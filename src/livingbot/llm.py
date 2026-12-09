@@ -136,6 +136,7 @@ class LLMClient:
         can_ignore: bool = False,
         lifts: LiftLog | None = None,
         bold: bool = False,
+        server_summary: str | None = None,
     ) -> LLMResult:
         directory = directory if directory is not None else Directory({})
         deps = BotDeps(
@@ -185,6 +186,8 @@ class LLMClient:
         if memories:
             memory_block = "\n".join(f"- {m}" for m in memories)
             parts.append(f"What I remember:\n{memory_block}\n\n")
+        if server_summary:
+            parts.append(_build_server_summary_block(server_summary))
         if server_emojis:
             parts.append(_build_server_emojis_block(server_emojis))
         if history:
@@ -456,6 +459,13 @@ def _build_commitments_block(
     return "\n".join(lines) + "\n\n"
 
 
+def _build_server_summary_block(summary: str) -> str:
+    return (
+        "What's been going on around the server lately (background you picked up, "
+        f"not something to recite):\n{summary}\n\n"
+    )
+
+
 def _build_history_block(history: list[str]) -> str:
     history_text = "\n".join(history)
     return (
@@ -463,7 +473,12 @@ def _build_history_block(history: list[str]) -> str:
         "The lines marked (you) are your own earlier messages. They are here so you stay "
         "coherent with what you already said — not as a style to copy. Don't recycle the "
         "wording, the emoji or the shape of your last message just because it is in "
-        "front of you.\n\n"
+        "front of you.\n"
+        "This is only the current stretch of the conversation; the first line is the "
+        "oldest one you can see. If the new messages point at something that isn't "
+        'here — "to", "jak mówiłem", "wczoraj", a plan or a joke you don\'t '
+        "recognise — read further back with load_context, starting from that first "
+        "line's id. If they don't, don't.\n\n"
     )
 
 

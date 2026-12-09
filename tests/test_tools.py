@@ -29,6 +29,7 @@ from livingbot.tools import (
     extract_images,
     fetch_link,
     format_message,
+    load_context,
     ignore_message,
     message_images,
     react_to_message,
@@ -1449,3 +1450,33 @@ async def test_take_photo_on_a_bold_reply_asks_for_a_bold_photo_prompt(
     await take_photo(ctx, description="mirror selfie", include_mugda=True)
 
     assert mock_gen.call_args.kwargs["bold"] is True
+
+
+def make_history_ctx(already_loaded: int) -> SimpleNamespace:
+    ctx = make_ctx()
+    ctx.deps.context_messages_loaded = already_loaded
+
+    async def fake_history(limit: int, before: discord.Object):
+        for i in range(limit):
+            message = make_link_message([], content="hi")
+            message.id = i
+            yield message
+
+    ctx.deps.channel.history = MagicMock(side_effect=fake_history)
+    return ctx
+
+
+async def test_load_context_near_budget_reads_only_whats_left() -> None:
+    ctx = make_history_ctx(already_loaded=config.LOAD_CONTEXT_BUDGET - 10)
+
+    await load_context(ctx, n=100, before_message_id=1)
+
+    assert ctx.deps.context_messages_loaded == config.LOAD_CONTEXT_BUDGET
+
+
+async def test_load_context_when_budget_spent_does_not_read_channel() -> None:
+    ctx = make_history_ctx(already_loaded=config.LOAD_CONTEXT_BUDGET)
+
+    await load_context(ctx, n=50, before_message_id=1)
+
+    ctx.deps.channel.history.assert_not_called()

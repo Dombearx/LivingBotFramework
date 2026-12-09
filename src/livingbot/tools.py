@@ -60,6 +60,7 @@ class BotDeps:
     # Set when this reply runs on the bold model. Her photo prompt is then written by
     # that model too, so a cheeky photo she decided on isn't toned down on the way.
     bold: bool = False
+    context_messages_loaded: int = 0
 
 
 # Marks her own lines in a formatted history. The prompt builder reads it back out to
@@ -269,12 +270,19 @@ async def load_context(
     """Load N previous messages (1–100) before the given message ID.
     Use an ID from the current conversation or a previous tool call result.
     Each returned message includes its ID for use in subsequent calls."""
+    remaining = config.LOAD_CONTEXT_BUDGET - ctx.deps.context_messages_loaded
+    if remaining <= 0:
+        return (
+            "You've already read as far back as you're going to. Stop loading and "
+            "answer with what you know."
+        )
     messages: list[discord.Message] = [
         msg
         async for msg in ctx.deps.channel.history(
-            limit=n, before=discord.Object(id=before_message_id)
+            limit=min(n, remaining), before=discord.Object(id=before_message_id)
         )
     ]
+    ctx.deps.context_messages_loaded += len(messages)
     if not messages:
         return "No earlier messages available."
     return "\n".join(format_message(msg) for msg in reversed(messages))

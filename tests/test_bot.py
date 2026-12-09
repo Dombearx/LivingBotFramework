@@ -7,6 +7,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
 import discord
 import pytest
 
+from livingbot.server_summary import ServerSummary
 from livingbot import clock, config, prompts
 from livingbot.bot import (
     IGNORED_OUTCOME,
@@ -246,6 +247,8 @@ def make_bot(
     lift_store: MagicMock | None = None,
     spice_classifier: MagicMock | None = None,
     chime_in_judge: MagicMock | None = None,
+    server_summary_store: MagicMock | None = None,
+    server_summarizer: MagicMock | None = None,
 ) -> LivingBot:
     intents = discord.Intents.default()
     intents.message_content = True
@@ -274,6 +277,8 @@ def make_bot(
         lift_store=lift_store,
         spice_classifier=spice_classifier,
         chime_in_judge=chime_in_judge,
+        server_summary_store=server_summary_store,
+        server_summarizer=server_summarizer,
         intents=intents,
     )
 
@@ -660,6 +665,7 @@ async def test_attempt_response_sends_all_queued_channel_messages_to_llm(
         directory=ANY,
         can_ignore=False,
         lifts=None,
+        server_summary=None,
         bold=False,
     )
 
@@ -3042,3 +3048,94 @@ async def test_progress_lifts_does_not_train_a_session_twice() -> None:
     await bot._progress_lifts()
 
     lift_store.save.assert_not_called()
+
+
+@patch("random.random", return_value=0.0)
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_attempt_response_truncates_long_messages_from_other_bots_in_history(
+    mock_user: PropertyMock,
+    mock_random: MagicMock,
+) -> None:
+    user = bot_user()
+    mock_user.return_value = user
+    llm_client = make_llm_client()
+    bot = make_bot(llm_client)
+    channel = make_channel()
+    other_bot = other_user()
+    other_bot.bot = True
+    report = make_message(author=other_bot, channel=channel)
+    report.clean_content = "x" * 1000
+
+    async def fake_history(limit: int, before: discord.Object):
+        yield report
+
+    channel.history = MagicMock(side_effect=fake_history)
+    queued = make_message(author=other_user(), mentions=[user], channel=channel)
+    bot._queue.add(queued)
+
+    await bot._attempt_response()
+
+    history = llm_client.complete.call_args.kwargs["history"]
+    assert len(history[0]) == config.HISTORY_BOT_MESSAGE_MAX_LENGTH + 1
+
+
+def make_summary_store(summary: ServerSummary | None) -> MagicMock:
+    store = MagicMock()
+    store.load = MagicMock(return_value=summary)
+    return store
+
+
+def make_server_summarizer(text: str | None) -> MagicMock:
+    summarizer = MagicMock()
+    summarizer.summarize = AsyncMock(return_value=text)
+    return summarizer
+
+
+async def test_server_summary_when_written_today_reuses_it_without_summarizing() -> (
+    None
+):
+    summarizer = make_server_summarizer("new")
+    bot = make_bot(
+        server_summary_store=make_summary_store(
+            ServerSummary(day=STABLE_NOW.date(), text="today's")
+        ),
+        server_summarizer=summarizer,
+    )
+
+    await bot._server_summary(STABLE_NOW)
+
+    summarizer.summarize.assert_not_called()
+
+
+@patch.object(LivingBot, "_server_digest", new_callable=AsyncMock)
+async def test_server_summary_when_stale_writes_and_saves_todays(
+    mock_digest: AsyncMock,
+) -> None:
+    mock_digest.return_value = ["#ogolne:", "  line"]
+    store = make_summary_store(
+        ServerSummary(day=STABLE_NOW.date() - timedelta(days=1), text="old")
+    )
+    bot = make_bot(
+        server_summary_store=store,
+        server_summarizer=make_server_summarizer("new"),
+    )
+
+    await bot._server_summary(STABLE_NOW)
+
+    store.save.assert_called_once_with(ServerSummary(day=STABLE_NOW.date(), text="new"))
+
+
+@patch.object(LivingBot, "_server_digest", new_callable=AsyncMock)
+async def test_server_summary_when_summarizer_fails_saves_nothing(
+    mock_digest: AsyncMock,
+) -> None:
+    mock_digest.return_value = ["#ogolne:", "  line"]
+    store = make_summary_store(None)
+    bot = make_bot(
+        server_summary_store=store,
+        server_summarizer=make_server_summarizer(None),
+    )
+
+    await bot._server_summary(STABLE_NOW)
+
+    store.save.assert_not_called()

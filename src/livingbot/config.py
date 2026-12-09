@@ -58,9 +58,19 @@ AWAKE_HOUR_END = 23
 # isn't answered the second AWAKE_HOUR_START ticks over.
 WAKE_UP_JITTER_MINUTES = 45.0
 STORY_AVOID_RECENT_LIMIT = 20
-# How many prior channel messages to automatically pull in as context each
-# time she responds, so replies don't come out of nowhere.
-CHANNEL_HISTORY_LIMIT = 20
+# How many prior channel messages are fetched as context each time she responds.
+# She keeps them back to the last long pause (CONVERSATION_GAP), so she sees the
+# conversation she is answering rather than a fixed slice of the channel, but always
+# at least CHANNEL_HISTORY_MIN so a reply after a quiet spell isn't context-free.
+CHANNEL_HISTORY_LIMIT = 40
+CHANNEL_HISTORY_MIN = 8
+CONVERSATION_GAP = timedelta(hours=3)
+# Other bots post long reports; in her history they are cut to this so they don't
+# crowd out what people actually said.
+HISTORY_BOT_MESSAGE_MAX_LENGTH = 300
+# Most earlier messages load_context may read for a single reply, across all its
+# calls, so a confused model can't page back through the whole channel.
+LOAD_CONTEXT_BUDGET = 150
 # How many images from those prior messages are re-attached for her to look at
 # again. Every one of them is re-uploaded to the model on each reply, so this
 # stays small — only the most recent pictures are worth seeing twice.
@@ -115,3 +125,8 @@ MESSAGE_GAP_SECONDS_MAX = 2.0
 # Share of edgy replies handed to the bold model. The dice are rolled before the spice
 # classifier, so the other replies don't pay for classifying at all.
 BOLD_MODEL_CHANCE = 0.1
+# The once-a-day recap of what the group has been up to. It is written lazily, the
+# first time she is about to say something on a given day, so quiet days cost nothing.
+SERVER_SUMMARY_DATA_PATH = Path("data/server_summary")
+SERVER_SUMMARY_WINDOW = timedelta(days=3)
+SERVER_SUMMARY_LIMIT_PER_CHANNEL = 150

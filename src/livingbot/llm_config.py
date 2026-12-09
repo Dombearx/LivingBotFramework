@@ -19,6 +19,8 @@ BOLD_CHAT_MODEL = "x-ai/grok-4.7"
 SPICE_CLASSIFIER_MODEL = "openai/gpt-6-luna"
 # Reads every human message in the bot channel that wasn't aimed at her, so cheap.
 CHIME_IN_MODEL = "openai/gpt-6-luna"
+# Writes the once-a-day recap of the group's chats; reads a few days of messages.
+SERVER_SUMMARY_MODEL = "openai/gpt-6-luna"
 # Runs on every reply, once per participant, and its judgements are fed straight back
 # into the chat agent's prompt — the highest-volume side agent, so it stays cheap.
 RELATION_UPDATER_MODEL = "openai/gpt-6-luna"
