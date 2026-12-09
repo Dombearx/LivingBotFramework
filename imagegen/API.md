@@ -1,6 +1,6 @@
 # Image generation service — API reference
 
-Turns a prompt into an image by running a RunPod job and returning the result.
+Turns a prompt into an image through OpenRouter's image API and returns the result.
 
 This document is the integration contract. It is written to be enough on its
 own: everything needed to build a working client is here, including the failure
@@ -11,7 +11,7 @@ modes and the operational limits that are easy to get wrong.
 | Method | Path | Purpose | Slow? |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Liveness check | no |
-| `POST` | `/generate` | Text-to-image, optionally with LoRA adapters | yes |
+| `POST` | `/generate` | Text-to-image | yes |
 | `POST` | `/generate-with-reference` | Image guided by reference images of a subject | yes |
 
 Both generation endpoints take JSON and return the same
@@ -63,7 +63,7 @@ any request that reaches it. Two consequences for integrators:
 - Images come back **base64-encoded without a data URI prefix**. Decode to get
   raw bytes.
 - Reference images go **in** as data URIs, *with* the prefix. The asymmetry is
-  deliberate: RunPod's edit model wants data URIs, and callers usually want raw
+  deliberate: the image API wants data URIs, and callers usually want raw
   bytes back.
 - Unknown fields in a request body are **ignored, not rejected**. A typo in an
   optional field name fails silently, so check names against this document.
@@ -79,17 +79,17 @@ curl http://image-service:8000/health
 # ok
 ```
 
-Returns `200` with the plain-text body `ok`. It does **not** call RunPod, so a
+Returns `200` with the plain-text body `ok`. It does **not** call OpenRouter, so a
 healthy response does not mean generation works — it will return `ok` even when
-`RUNPOD_API_KEY` is missing and every generation call would fail. Treat it as a
+`OPENROUTER_API_KEY` is missing and every generation call would fail. Treat it as a
 liveness/readiness probe only.
 
 ---
 
 ## `POST /generate`
 
-Renders a prompt with no subject to keep consistent. Backed by RunPod's
-`qwen-image-t2i`, or `qwen-image-t2i-lora` when adapters are supplied.
+Renders a prompt with no subject to keep consistent. Backed by OpenRouter's
+`qwen/qwen-image-2.1-turbo` at 1K resolution.
 
 Use it for scenery, objects, and any scene where nothing has to look the same as
 it did in a previous image.
@@ -100,31 +100,11 @@ it did in a previous image.
 | --- | --- | --- | --- | --- |
 | `prompt` | string | yes | — | Non-empty. The complete prompt; see [Prompting](#prompting). |
 | `seed` | integer | no | `-1` | `-1` means random. Fixed non-negative values make results reproducible. |
-| `loras` | array of [`Lora`](#lora) | no | `[]` | Supplying any reroutes to the LoRA endpoint. |
 
 ```json
 {
   "prompt": "Studio Ghibli style hand-painted anime illustration, a quiet park path at dusk, warm painterly lighting",
-  "seed": -1,
-  "loras": []
-}
-```
-
-### LoRA adapters
-
-Supplying a non-empty `loras` array switches the job to a **different RunPod
-endpoint** (`qwen-image-t2i-lora`), because the plain text-to-image endpoint
-rejects the field. This is transparent to the caller but has consequences:
-
-- Jobs take longer, since RunPod downloads the adapter weights per job.
-- The cost differs from a plain text-to-image job.
-- `path` must be reachable **from RunPod**, not from you — it is fetched
-  server-side. A URL that only resolves on your private network will fail.
-
-```json
-{
-  "prompt": "a quiet park path at dusk",
-  "loras": [{ "path": "https://civitai.com/api/download/models/2181392", "scale": 1.0 }]
+  "seed": -1
 }
 ```
 
@@ -133,8 +113,8 @@ rejects the field. This is transparent to the caller but has consequences:
 ## `POST /generate-with-reference`
 
 Renders a prompt while keeping a subject consistent with supplied reference
-images. Backed by RunPod's `nano-banana-edit`, a hosted Gemini image model that
-reads the references to preserve the subject's face, build and identity.
+images. Backed by the same OpenRouter model as `/generate`, which reads the
+references to preserve the subject's face, build and identity.
 
 Use it whenever a specific person or character has to be recognisably the same
 across a series of images.
@@ -179,20 +159,12 @@ Practical notes:
 
 ### Not supported here
 
-`seed` and `loras` do not apply to this endpoint. The underlying model accepts
-only a prompt and images. Sending them is **silently ignored, not rejected** —
-you will get an image back that took no notice of either.
+`seed` does not apply to this endpoint. Sending it is **silently ignored, not
+rejected**.
 
 ---
 
 ## Shared types
-
-### `Lora`
-
-| Field | Type | Required | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `path` | string | yes | — | Non-empty. Public URL RunPod downloads weights from. |
-| `scale` | number | no | `1.0` | Strength. Lower blends with the base model. |
 
 ### `GenerateResponse`
 
@@ -201,10 +173,10 @@ Returned by both generation endpoints on success.
 | Field | Type | Nullable | Notes |
 | --- | --- | --- | --- |
 | `image_base64` | string | no | The image, base64, **no data URI prefix**. |
-| `cost` | number | **yes** | USD RunPod charged. `null` when not reported. |
+| `cost` | number | **yes** | USD OpenRouter charged. `null` when not reported. |
 
 ```json
-{ "image_base64": "iVBORw0KGgoAAAANSUhEUg...", "cost": 0.021 }
+{ "image_base64": "iVBORw0KGgoAAAANSUhEUg...", "cost": 0.018 }
 ```
 
 Two things to handle:
@@ -226,17 +198,17 @@ image_bytes = base64.b64decode(response["image_base64"])
 | --- | --- | --- |
 | `200` | Success. | — |
 | `422` | Request body failed validation — missing `prompt`, empty string, empty `reference_images`. Body lists the offending fields. | No. Fix the request. |
-| `500` | Upstream failure: RunPod job failed or timed out, image download failed, or `RUNPOD_API_KEY` is unset on the service. | Maybe, with backoff. |
+| `500` | Upstream failure: OpenRouter rejected or failed the request (including the image model refusing the prompt), or `OPENROUTER_API_KEY` is unset on the service. | Maybe, with backoff. |
 
 **`500` carries no machine-readable failure code.** It is FastAPI's default
-error payload, so a caller cannot distinguish "RunPod is briefly busy" from
+error payload, so a caller cannot distinguish "OpenRouter is briefly busy" from
 "the service is misconfigured". Treat every `500` as a generic upstream failure:
 retry a small number of times with backoff, then give up and surface a failure
 to your user. Do not parse the body to branch on the cause.
 
-**The service does not retry internally.** One request is one RunPod job. If you
-want retries, implement them in your client — and note that a retry is a second
-billable job.
+**The service does not retry internally.** One request is one OpenRouter image
+call. If you want retries, implement them in your client — and note that a retry
+is a second billable image.
 
 ---
 
@@ -244,18 +216,12 @@ billable job.
 
 Generation is **synchronous**. The request blocks until the image is ready.
 
-Worst case, derived from the service's own limits:
+The service gives OpenRouter up to 300 s per request; typical calls finish in
+10–30 s.
 
-| Phase | Limit |
-| --- | --- |
-| Submit job (`/runsync`, blocks server-side) | 100 s |
-| Poll until complete | 180 s |
-| Download the finished image | 60 s |
-| **Total worst case** | **≈ 350 s** |
-
-**Set a client timeout of at least 360 seconds.** A shorter timeout will abandon
-jobs that would have succeeded — and you are billed for them anyway, because the
-RunPod job runs to completion regardless of whether anyone is still listening.
+**Set a client timeout of at least 360 seconds.** A shorter timeout can abandon
+requests that would have succeeded — and you are billed for them anyway, because
+the image is generated regardless of whether anyone is still listening.
 
 There is **no job handle, callback, or polling API**. A dropped connection loses
 the result permanently. If your caller cannot hold a connection that long, put a
@@ -267,8 +233,8 @@ latency as unbounded-ish and never call this on a latency-sensitive path.
 ## Concurrency and rate limits
 
 The service imposes none. It does not queue, throttle, or cap concurrent jobs —
-every request goes straight to RunPod. Concurrency limits and spend control are
-the caller's responsibility, and RunPod's.
+every request goes straight to OpenRouter. Concurrency limits and spend control
+are the caller's responsibility, and OpenRouter's.
 
 ## Cost
 

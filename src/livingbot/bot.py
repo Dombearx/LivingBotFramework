@@ -12,12 +12,14 @@ import logfire
 from livingbot import clock, config, prompts
 from livingbot.activity_notes import ActivityNotesStore
 from livingbot.calendar import Calendar, CalendarStore, WeekPlanner
+from livingbot.chime_in import ChimeInJudge
 from livingbot.commitment_timing import CommitmentTimingJudge
 from livingbot.directory import Directory
 from livingbot.commitments import Commitment, CommitmentStatus, CommitmentStore
 from livingbot.hobbies import EXPERIENCE_PER_SESSION, HobbyStore, find_hobby
 from livingbot.ignoring import IgnoreStore, may_ignore, record_ignore
 from livingbot.inventory import InventoryStore
+from livingbot.lifts import LiftLog, LiftStore, train_session
 from livingbot.llm import LLMClient, LLMResult, own_messages
 from livingbot.reply_shapes import ReplyShapeLabeller
 from livingbot.memory import MemoryStore
@@ -45,8 +47,10 @@ from livingbot.relations import (
 from livingbot.spending import SpendingStore
 from livingbot.image import generate_image
 from livingbot.scheduled_posts import ScheduledPostStore
+from livingbot.spice import SpiceClassifier
 from livingbot.spontaneous import SpontaneousStore
 from livingbot.stories import Story, StoryGenerator, StoryStore
+from livingbot.style import split_into_messages, strip_long_dashes
 from livingbot.timeformat import humanize_ago
 from livingbot.tools import (
     MessageImage,
@@ -74,12 +78,20 @@ async def _send_chunked(
     directory: Directory,
     photo: bytes | None = None,
 ) -> None:
-    text = directory.to_mentions(text)
+    text = directory.to_mentions(strip_long_dashes(text))
     chunks = [
-        text[i : i + DISCORD_MAX_LENGTH]
-        for i in range(0, len(text), DISCORD_MAX_LENGTH)
+        part[i : i + DISCORD_MAX_LENGTH]
+        for part in split_into_messages(text) or [text]
+        for i in range(0, len(part), DISCORD_MAX_LENGTH)
     ]
     for i, chunk in enumerate(chunks):
+        if i > 0:
+            # Back-to-back messages landing in the same instant read as a bot.
+            await asyncio.sleep(
+                random.uniform(
+                    config.MESSAGE_GAP_SECONDS_MIN, config.MESSAGE_GAP_SECONDS_MAX
+                )
+            )
         is_last = i == len(chunks) - 1
         if is_last and photo is not None:
             file = discord.File(io.BytesIO(photo), filename="photo.jpg")
@@ -168,6 +180,9 @@ class LivingBot(discord.Client):
         reply_shape_labeller: ReplyShapeLabeller,
         spontaneous_store: SpontaneousStore | None = None,
         scheduled_post_store: ScheduledPostStore | None = None,
+        lift_store: LiftStore | None = None,
+        spice_classifier: SpiceClassifier | None = None,
+        chime_in_judge: ChimeInJudge | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -199,6 +214,10 @@ class LivingBot(discord.Client):
         self._reply_shape_labeller = reply_shape_labeller
         self._spontaneous_store = spontaneous_store
         self._scheduled_post_store = scheduled_post_store
+        self._lift_store = lift_store
+        self._spice_classifier = spice_classifier
+        self._chime_in_judge = chime_in_judge
+        self._last_chime_in_at: datetime | None = None
 
     @property
     def memory_store(self) -> MemoryStore:
@@ -284,6 +303,7 @@ class LivingBot(discord.Client):
             try:
                 with logfire.span("life_loop_iteration"):
                     await self._ensure_week_planned()
+                    await self._progress_lifts()
                     await self._ensure_morning_mood_refresh()
                     await self._story_store.prune_stale(clock.now())
                     await self._maybe_post_spontaneously()
@@ -338,6 +358,7 @@ class LivingBot(discord.Client):
         # the same person talking to the same people, and only it can reach for
         # take_photo or mark a story told as it tells one.
         directory = self._directory()
+        server_digest = await self._server_digest(now)
         result = await self._llm_client.complete(
             [],
             channel,
@@ -353,14 +374,147 @@ class LivingBot(discord.Client):
             now,
             relations=self._relation_store.all(),
             mood=self._mood_store.load(),
-            trigger=prompts.SPONTANEOUS_TRIGGER_MESSAGE,
+            trigger=prompts.build_spontaneous_trigger(server_digest),
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
+            lifts=self._lifts(),
         )
         if result.photo is not None:
             self._on_photo_taken()
         await _send_chunked(channel, result.output, directory, photo=result.photo)
         logger.info("Posted a spontaneous message to channel %s", channel.id)
+
+    def _lifts(self) -> LiftLog | None:
+        if self._lift_store is None:
+            return None
+        return self._lift_store.load()
+
+    async def _progress_lifts(self) -> None:
+        if self._lift_store is None:
+            return
+        now = clock.now()
+        finished = [
+            entry
+            for entry in self._calendar_store.load().past(now)
+            if entry.hobby == config.LIFT_HOBBY
+        ]
+        async with self._state_lock:
+            log = self._lift_store.load()
+            processed = set(log.processed_session_ids)
+            fresh = [entry for entry in finished if entry.id not in processed]
+            if not fresh:
+                return
+            for entry in sorted(fresh, key=lambda e: e.end):
+                log = train_session(log, entry.id, entry.end)
+            self._lift_store.save(log)
+        logger.info("Trained %d finished gym session(s)", len(fresh))
+
+    async def _server_digest(self, now: datetime) -> list[str]:
+        since = now - config.SERVER_DIGEST_WINDOW
+        lines: list[str] = []
+        for channel_id in config.SERVER_DIGEST_CHANNEL_IDS:
+            channel = self.get_channel(channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                logger.warning("Digest channel %s not available", channel_id)
+                continue
+            newest_first = [
+                message
+                async for message in channel.history(
+                    limit=config.SERVER_DIGEST_LIMIT_PER_CHANNEL,
+                    after=since.replace(tzinfo=clock.LOCAL_TZ),
+                    oldest_first=False,
+                )
+            ]
+            messages = list(reversed(newest_first))
+            if not messages:
+                continue
+            lines.append(f"#{channel.name}:")
+            for message in messages:
+                line = format_message(message, own=message.author == self.user)
+                if len(line) > config.SERVER_DIGEST_MAX_LINE_LENGTH:
+                    line = line[: config.SERVER_DIGEST_MAX_LINE_LENGTH].rstrip() + "…"
+                lines.append(f"  {line}")
+        return lines
+
+    async def _wants_bold_model(
+        self, history: list[str], new_messages: list[str]
+    ) -> bool:
+        if self._spice_classifier is None:
+            return False
+        if random.random() >= config.BOLD_MODEL_CHANCE:
+            return False
+        verdict = await self._spice_classifier.classify(history, new_messages)
+        if verdict is None:
+            return False
+        logger.debug("Spice verdict bold=%s: %s", verdict.bold, verdict.reason)
+        return verdict.bold
+
+    async def _maybe_chime_in(self, message: discord.Message) -> None:
+        if self._chime_in_judge is None:
+            return
+        if message.channel.id != config.RANDOM_POST_CHANNEL_ID or message.author.bot:
+            return
+        now = clock.now()
+        if not is_awake(now) or self._resting or self._response_lock.locked():
+            return
+        if (
+            self._last_chime_in_at is not None
+            and now - self._last_chime_in_at < config.CHIME_IN_COOLDOWN
+        ):
+            return
+        channel = message.channel
+        history_messages = [
+            m
+            async for m in channel.history(
+                limit=config.CHIME_IN_HISTORY_LIMIT, before=message
+            )
+        ]
+        history = [
+            format_message(m, own=m.author == self.user)
+            for m in reversed(history_messages)
+        ] + [format_message(message)]
+        decision = await self._chime_in_judge.decide(history)
+        if decision is None or not decision.chime_in:
+            return
+        # Claimed before the slow reply below, so a burst of messages arriving while
+        # she types can't send her butting in twice.
+        self._last_chime_in_at = now
+        with logfire.span(
+            "chime_in", channel_id=channel.id, reason=decision.reason
+        ) as span:
+            async with self._state_lock:
+                self._mood_store.save(add_fatigue(self._mood_store.load(), 1))
+            bold = await self._wants_bold_model(history[:-1], history[-1:])
+            span.set_attribute("bold", bold)
+            directory = self._directory()
+            result = await self._llm_client.complete(
+                [],
+                channel,
+                channel.id,
+                self._calendar_store,
+                self._activity_notes_store,
+                self._inventory_store,
+                self._spending_store,
+                self._hobby_store,
+                self._story_store,
+                self._preference_store,
+                self._commitment_store,
+                now,
+                relations=[self._relation_store.load(str(message.author.id))],
+                mood=self._mood_store.load(),
+                history=history,
+                trigger=prompts.CHIME_IN_TRIGGER_MESSAGE,
+                server_emojis=self._server_emojis_for_message(channel),
+                directory=directory,
+                lifts=self._lifts(),
+                bold=bold,
+            )
+            if not result.output:
+                return
+            if result.photo is not None:
+                self._on_photo_taken()
+            await _send_chunked(channel, result.output, directory, photo=result.photo)
+        logger.info("Chimed in on channel %s: %s", channel.id, decision.reason)
 
     async def _maybe_post_scheduled(self) -> None:
         if config.RANDOM_POST_CHANNEL_ID is None:
@@ -410,6 +564,7 @@ class LivingBot(discord.Client):
             ),
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
+            lifts=self._lifts(),
         )
         if result.photo is not None:
             self._on_photo_taken()
@@ -424,8 +579,14 @@ class LivingBot(discord.Client):
         if not is_awake(now):
             return
         # Everything here is a cheap local filter: a promise only costs a
-        # judgement call once its own estimated wait has run out.
-        waiting = self._commitment_store.load().awaiting_followup(now)
+        # judgement call once its own estimated wait has run out. Promises made in
+        # any other channel wait for the person to bring them up again: she only
+        # ever speaks unprompted in the bot channel, so she doesn't spam the rest.
+        waiting = [
+            commitment
+            for commitment in self._commitment_store.load().awaiting_followup(now)
+            if commitment.channel_id == config.RANDOM_POST_CHANNEL_ID
+        ]
         for commitment in waiting:
             if await self._maybe_follow_up_on(commitment, now):
                 # One unprompted message per waking, however many are due.
@@ -530,6 +691,7 @@ class LivingBot(discord.Client):
             trigger=prompts.COMMITMENT_TRIGGER_MESSAGE,
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
+            lifts=self._lifts(),
         )
         if result.photo is not None:
             self._on_photo_taken()
@@ -705,6 +867,7 @@ class LivingBot(discord.Client):
             return
 
         if not await self._is_directed_at_bot(message):
+            await self._maybe_chime_in(message)
             return
 
         with logfire.span(
@@ -890,6 +1053,8 @@ class LivingBot(discord.Client):
                         own_messages(history)
                     )
                     span.set_attribute("shared_ending", shared_ending or "")
+                    bold = await self._wants_bold_model(history, formatted)
+                    span.set_attribute("bold", bold)
                     directory = self._directory()
                     result = await self._llm_client.complete(
                         formatted,
@@ -918,6 +1083,8 @@ class LivingBot(discord.Client):
                         commitments=commitments,
                         directory=directory,
                         can_ignore=can_ignore,
+                        lifts=self._lifts(),
+                        bold=bold,
                     )
                     span.set_attribute("photo", result.photo is not None)
                     span.set_attribute("ignored", result.ignored)
@@ -1132,6 +1299,9 @@ def build() -> LivingBot:
     reply_shape_labeller = ReplyShapeLabeller.create()
     spontaneous_store = SpontaneousStore(config.SPONTANEOUS_DATA_PATH)
     scheduled_post_store = ScheduledPostStore(config.SCHEDULED_POST_DATA_PATH)
+    lift_store = LiftStore(config.LIFT_DATA_PATH)
+    spice_classifier = SpiceClassifier.create()
+    chime_in_judge = ChimeInJudge.create()
     return LivingBot(
         llm_client=llm_client,
         memory_store=memory_store,
@@ -1154,6 +1324,9 @@ def build() -> LivingBot:
         reply_shape_labeller=reply_shape_labeller,
         spontaneous_store=spontaneous_store,
         scheduled_post_store=scheduled_post_store,
+        lift_store=lift_store,
+        spice_classifier=spice_classifier,
+        chime_in_judge=chime_in_judge,
         intents=intents,
     )
 

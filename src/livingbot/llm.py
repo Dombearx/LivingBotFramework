@@ -12,6 +12,7 @@ from livingbot.calendar import Calendar, CalendarStore, PlanEntry
 from livingbot.commitments import Commitment, CommitmentStore
 from livingbot.hobbies import Hobbies, HobbyStore, recent_hobbies
 from livingbot.inventory import InventoryItem, InventoryStore
+from livingbot.lifts import LiftLog, build_lifts_block
 from livingbot.mood import Mood, build_mood_block, is_awake
 from livingbot.preferences import Preferences, PreferenceStore
 from livingbot.directory import Directory
@@ -66,9 +67,16 @@ class LLMClient:
         return cls(
             llm_config.build_chat_model(llm_config.CHAT_MODEL, reasoning_effort="low"),
             prompts.SYSTEM_PROMPT,
+            bold_model=llm_config.build_chat_model(llm_config.BOLD_CHAT_MODEL),
         )
 
-    def __init__(self, model: OpenAIChatModel, instructions: str) -> None:
+    def __init__(
+        self,
+        model: OpenAIChatModel,
+        instructions: str,
+        bold_model: OpenAIChatModel | None = None,
+    ) -> None:
+        self._bold_model = bold_model
         self._agent: Agent[BotDeps, str] = Agent(
             model,
             name="chat",
@@ -126,6 +134,8 @@ class LLMClient:
         server_emojis: list[str] | None = None,
         directory: Directory | None = None,
         can_ignore: bool = False,
+        lifts: LiftLog | None = None,
+        bold: bool = False,
     ) -> LLMResult:
         directory = directory if directory is not None else Directory({})
         deps = BotDeps(
@@ -142,6 +152,7 @@ class LLMClient:
             directory=directory,
             can_ignore=can_ignore,
             can_react=bool(user_messages),
+            bold=bold,
         )
         parts: list[str] = []
         if photo_hint:
@@ -159,6 +170,8 @@ class LLMClient:
         recent_block = _build_recent_block(hobbies, recent_items, now)
         if recent_block:
             parts.append(recent_block)
+        if lifts is not None:
+            parts.append(build_lifts_block(lifts, now))
         if mood is not None:
             parts.append(build_mood_block(mood, now))
         parts.append(spending_store.summary() + "\n\n")
@@ -191,7 +204,11 @@ class LLMClient:
             *(image.content for image in images),
         ]
         try:
-            run_result = await self._agent.run(prompt, deps=deps)
+            run_result = await self._agent.run(
+                prompt,
+                deps=deps,
+                model=self._bold_model if bold else None,
+            )
         except UnexpectedModelBehavior:
             # Answering with silence or a bare reaction means ending the turn with no
             # text at all, which the agent's str output rejects and retries into this

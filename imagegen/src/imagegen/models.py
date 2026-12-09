@@ -1,40 +1,6 @@
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class Lora(BaseModel):
-    """A LoRA adapter layered on top of the base text-to-image model."""
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "examples": [
-                {
-                    "path": "https://civitai.com/api/download/models/2181392",
-                    "scale": 1.0,
-                }
-            ]
-        }
-    )
-
-    path: str = Field(
-        min_length=1,
-        description=(
-            "Publicly reachable URL that RunPod downloads the adapter weights "
-            "from, such as a Civitai download link. RunPod fetches this itself, "
-            "so it must be reachable from the public internet rather than from "
-            "the caller."
-        ),
-        examples=["https://civitai.com/api/download/models/2181392"],
-    )
-    scale: float = Field(
-        default=1.0,
-        description=(
-            "How strongly the adapter is applied. 1.0 is full strength; lower "
-            "values blend it with the base model."
-        ),
-        examples=[1.0],
-    )
-
-
 class GenerateRequest(BaseModel):
     """Body for POST /generate."""
 
@@ -47,7 +13,6 @@ class GenerateRequest(BaseModel):
                         "a quiet park path at dusk, warm painterly lighting"
                     ),
                     "seed": -1,
-                    "loras": [],
                 }
             ]
         }
@@ -65,22 +30,12 @@ class GenerateRequest(BaseModel):
     seed: int = Field(
         default=-1,
         description=(
-            "Seed for reproducible output. -1 asks RunPod for a random seed, "
+            "Seed for reproducible output. -1 means a random seed, "
             "which means repeat calls with the same prompt return different "
             "images. Pass a fixed non-negative value to make a result "
             "repeatable."
         ),
         examples=[-1],
-    )
-    loras: list[Lora] = Field(
-        default_factory=list,
-        description=(
-            "Optional LoRA adapters. Supplying any switches the job to RunPod's "
-            "qwen-image-t2i-lora endpoint, because the plain text-to-image "
-            "endpoint rejects the field; leaving it empty uses the plain one. "
-            "Expect longer jobs and a different cost when adapters are used, "
-            "since RunPod downloads the weights per job."
-        ),
     )
 
 
@@ -132,7 +87,7 @@ class GenerateResponse(BaseModel):
 
     model_config = ConfigDict(
         json_schema_extra={
-            "examples": [{"image_base64": "iVBORw0KGgoAAAANSUhEUg...", "cost": 0.021}]
+            "examples": [{"image_base64": "iVBORw0KGgoAAAANSUhEUg...", "cost": 0.018}]
         }
     )
 
@@ -146,9 +101,9 @@ class GenerateResponse(BaseModel):
     )
     cost: float | None = Field(
         description=(
-            "What RunPod charged for the job, in USD. Null when RunPod did not "
+            "What OpenRouter charged for the image, in USD. Null when it did not "
             "report a cost, so treat it as informational rather than "
             "guaranteed."
         ),
-        examples=[0.021],
+        examples=[0.018],
     )

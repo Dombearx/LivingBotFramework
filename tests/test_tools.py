@@ -1433,3 +1433,19 @@ async def test_react_to_message_when_she_is_not_answering_anyone_tells_her_to_sp
     result = await react_to_message(ctx, "77", "🔥")
 
     assert "nothing to react to here" in result
+
+
+@patch(
+    "livingbot.image.generate_image",
+    new_callable=AsyncMock,
+    return_value=b"image-bytes",
+)
+async def test_take_photo_on_a_bold_reply_asks_for_a_bold_photo_prompt(
+    mock_gen: AsyncMock,
+) -> None:
+    ctx = make_photo_ctx()
+    ctx.deps.bold = True
+
+    await take_photo(ctx, description="mirror selfie", include_mugda=True)
+
+    assert mock_gen.call_args.kwargs["bold"] is True

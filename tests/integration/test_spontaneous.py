@@ -2,7 +2,7 @@
 Integration tests verifying that Mugda's unprompted messages sound natural.
 
 The spontaneous post is written by the main chat agent driven with
-SPONTANEOUS_TRIGGER_MESSAGE, so these exercise the same agent as the chat tests.
+build_spontaneous_trigger, so these exercise the same agent as the chat tests.
 Uses an LLM-as-judge to evaluate the message against a rubric. Run on demand:
 uv run pytest tests/integration/test_spontaneous.py
 Requires OPENROUTER_API_KEY in the environment.
@@ -115,7 +115,7 @@ async def _run_spontaneously(
         _NOW,
         relations=relations,
         mood=Mood(value=mood_value),
-        trigger=prompts.SPONTANEOUS_TRIGGER_MESSAGE,
+        trigger=prompts.build_spontaneous_trigger([]),
         directory=DIRECTORY,
     )
     return result, story_store
