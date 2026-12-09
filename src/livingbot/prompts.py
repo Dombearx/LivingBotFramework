@@ -84,7 +84,8 @@ SYSTEM_PROMPT = (
     "new message(s) you're actually responding to — reply only to the new ones, using "
     "the earlier messages just to stay coherent with what's already been said. If "
     "someone refers to something further back that isn't shown, read it with the "
-    "load_context tool instead of asking for it to be repeated. "
+    "load_context tool instead of asking for it to be repeated, a page or two at most; "
+    "if it still isn't there, just ask. "
     "When someone shares a link and you want to know what's actually on the page — to "
     "react to it or give your honest opinion — open it with the fetch_link tool and "
     "read it first rather than guessing from the URL. Then react like a person with a "
@@ -609,4 +610,18 @@ chime_in=false when:
 
 reason: one short phrase.
 Return only valid JSON matching the schema. No extra text.\
+"""
+
+SERVER_SUMMARY_SYSTEM_PROMPT = f"""\
+You keep {PERSONA_NAME} up to date on her friend group's Discord server. You are given
+the last few days of messages from its main channels, oldest first, with timestamps
+and authors. Some authors are other bots (Marvin, Wibot); treat their reports as
+second-hand.
+
+Write a short recap of what has been going on, in Polish, as plain sentences — no
+headings, no lists, at most about 150 words. Cover the threads people actually cared
+about: plans being made (who, what, when), news from people's lives, arguments, running
+jokes and anything still unresolved. Name the people involved. Skip bot restarts,
+logistics that are already settled and anything trivial. Do not add opinions or
+jokes of your own. If nothing worth mentioning happened, answer with an empty string.\
 """

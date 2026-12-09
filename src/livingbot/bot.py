@@ -16,6 +16,7 @@ from livingbot.chime_in import ChimeInJudge
 from livingbot.commitment_timing import CommitmentTimingJudge
 from livingbot.directory import Directory
 from livingbot.commitments import Commitment, CommitmentStatus, CommitmentStore
+from livingbot.history import current_conversation
 from livingbot.hobbies import EXPERIENCE_PER_SESSION, HobbyStore, find_hobby
 from livingbot.ignoring import IgnoreStore, may_ignore, record_ignore
 from livingbot.inventory import InventoryStore
@@ -43,6 +44,11 @@ from livingbot.relations import (
     RelationStore,
     RelationUpdater,
     apply_update,
+)
+from livingbot.server_summary import (
+    ServerSummarizer,
+    ServerSummary,
+    ServerSummaryStore,
 )
 from livingbot.spending import SpendingStore
 from livingbot.image import generate_image
@@ -183,6 +189,8 @@ class LivingBot(discord.Client):
         lift_store: LiftStore | None = None,
         spice_classifier: SpiceClassifier | None = None,
         chime_in_judge: ChimeInJudge | None = None,
+        server_summary_store: ServerSummaryStore | None = None,
+        server_summarizer: ServerSummarizer | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -218,6 +226,11 @@ class LivingBot(discord.Client):
         self._spice_classifier = spice_classifier
         self._chime_in_judge = chime_in_judge
         self._last_chime_in_at: datetime | None = None
+        self._server_summary_store = server_summary_store
+        self._server_summarizer = server_summarizer
+        # Separate from _state_lock: writing the summary waits on the LLM, and nothing
+        # else should stall behind that.
+        self._server_summary_lock = asyncio.Lock()
 
     @property
     def memory_store(self) -> MemoryStore:
@@ -378,6 +391,7 @@ class LivingBot(discord.Client):
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
             lifts=self._lifts(),
+            server_summary=await self._server_summary(now),
         )
         if result.photo is not None:
             self._on_photo_taken()
@@ -409,8 +423,32 @@ class LivingBot(discord.Client):
             self._lift_store.save(log)
         logger.info("Trained %d finished gym session(s)", len(fresh))
 
-    async def _server_digest(self, now: datetime) -> list[str]:
-        since = now - config.SERVER_DIGEST_WINDOW
+    async def _server_summary(self, now: datetime) -> str | None:
+        if self._server_summary_store is None or self._server_summarizer is None:
+            return None
+        async with self._server_summary_lock:
+            summary = self._server_summary_store.load()
+            if summary is not None and summary.day == now.date():
+                return summary.text or None
+            digest = await self._server_digest(
+                now,
+                config.SERVER_SUMMARY_WINDOW,
+                config.SERVER_SUMMARY_LIMIT_PER_CHANNEL,
+            )
+            text = await self._server_summarizer.summarize(digest) if digest else ""
+            if text is None:
+                return None
+            self._server_summary_store.save(ServerSummary(day=now.date(), text=text))
+            logger.info("Wrote today's server summary")
+            return text or None
+
+    async def _server_digest(
+        self,
+        now: datetime,
+        window: timedelta = config.SERVER_DIGEST_WINDOW,
+        limit_per_channel: int = config.SERVER_DIGEST_LIMIT_PER_CHANNEL,
+    ) -> list[str]:
+        since = now - window
         lines: list[str] = []
         for channel_id in config.SERVER_DIGEST_CHANNEL_IDS:
             channel = self.get_channel(channel_id)
@@ -420,7 +458,7 @@ class LivingBot(discord.Client):
             newest_first = [
                 message
                 async for message in channel.history(
-                    limit=config.SERVER_DIGEST_LIMIT_PER_CHANNEL,
+                    limit=limit_per_channel,
                     after=since.replace(tzinfo=clock.LOCAL_TZ),
                     oldest_first=False,
                 )
@@ -507,6 +545,7 @@ class LivingBot(discord.Client):
                 server_emojis=self._server_emojis_for_message(channel),
                 directory=directory,
                 lifts=self._lifts(),
+                server_summary=await self._server_summary(now),
                 bold=bold,
             )
             if not result.output:
@@ -565,6 +604,7 @@ class LivingBot(discord.Client):
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
             lifts=self._lifts(),
+            server_summary=await self._server_summary(now),
         )
         if result.photo is not None:
             self._on_photo_taken()
@@ -692,6 +732,7 @@ class LivingBot(discord.Client):
             server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
             lifts=self._lifts(),
+            server_summary=await self._server_summary(now),
         )
         if result.photo is not None:
             self._on_photo_taken()
@@ -951,6 +992,15 @@ class LivingBot(discord.Client):
             replied_to_own=replied_to is not None and replied_to.author == self.user,
         )
 
+    def _format_history(
+        self, message: discord.Message, replies: dict[int, discord.Message]
+    ) -> str:
+        line = self._format(message, replies)
+        is_other_bot = message.author.bot and message.author != self.user
+        if is_other_bot and len(line) > config.HISTORY_BOT_MESSAGE_MAX_LENGTH:
+            line = line[: config.HISTORY_BOT_MESSAGE_MAX_LENGTH].rstrip() + "…"
+        return line
+
     async def _gather_images(
         self,
         messages: list[discord.Message],
@@ -1018,17 +1068,22 @@ class LivingBot(discord.Client):
                     channel_id=channel.id,
                     message_count=len(messages),
                 ) as span:
-                    history_messages = [
-                        m
-                        async for m in channel.history(
-                            limit=config.CHANNEL_HISTORY_LIMIT,
-                            before=discord.Object(id=messages[0].id),
-                        )
-                    ]
+                    history_messages = current_conversation(
+                        [
+                            m
+                            async for m in channel.history(
+                                limit=config.CHANNEL_HISTORY_LIMIT,
+                                before=discord.Object(id=messages[0].id),
+                            )
+                        ],
+                        config.CHANNEL_HISTORY_MIN,
+                        config.CONVERSATION_GAP,
+                    )
                     replies = await self._resolve_replies(messages + history_messages)
                     formatted = [self._format(m, replies) for m in messages]
                     history = [
-                        self._format(m, replies) for m in reversed(history_messages)
+                        self._format_history(m, replies)
+                        for m in reversed(history_messages)
                     ]
                     images = await self._gather_images(
                         messages, history_messages, replies
@@ -1084,6 +1139,7 @@ class LivingBot(discord.Client):
                         directory=directory,
                         can_ignore=can_ignore,
                         lifts=self._lifts(),
+                        server_summary=await self._server_summary(now),
                         bold=bold,
                     )
                     span.set_attribute("photo", result.photo is not None)
@@ -1302,6 +1358,8 @@ def build() -> LivingBot:
     lift_store = LiftStore(config.LIFT_DATA_PATH)
     spice_classifier = SpiceClassifier.create()
     chime_in_judge = ChimeInJudge.create()
+    server_summary_store = ServerSummaryStore(config.SERVER_SUMMARY_DATA_PATH)
+    server_summarizer = ServerSummarizer.create()
     return LivingBot(
         llm_client=llm_client,
         memory_store=memory_store,
@@ -1327,6 +1385,8 @@ def build() -> LivingBot:
         lift_store=lift_store,
         spice_classifier=spice_classifier,
         chime_in_judge=chime_in_judge,
+        server_summary_store=server_summary_store,
+        server_summarizer=server_summarizer,
         intents=intents,
     )
 
