@@ -78,11 +78,40 @@ SERVER_EMOJI_REMINDER_INTERVAL = 10
 # Channel she drops the occasional unprompted message into. Set this to the
 # hardcoded channel's ID; while it is None she never posts on her own.
 RANDOM_POST_CHANNEL_ID: int | None = 1184946204333850694
-RANDOM_POST_MIN_DAYS = 7.0
-RANDOM_POST_MAX_DAYS = 10.0
+RANDOM_POST_MIN_DAYS = 2.0
+RANDOM_POST_MAX_DAYS = 4.0
 # How long a message must have sat unanswered before she is told why she is only
 # getting to it now. Below this, a reply is prompt enough to need no explanation.
 DELAY_EXPLANATION_THRESHOLD = timedelta(minutes=20)
 ONBOARDING_PERIOD = timedelta(days=3)
 ONBOARDING_RESPONSE_BOOST = 2.0
 ONBOARDING_REST_DELAY_DIVISOR = 4.0
+LIFT_DATA_PATH = Path("data/lifts")
+# The hobby whose finished calendar sessions move her lifting numbers.
+LIFT_HOBBY = "gym"
+# Chance a session sets a PR while she is far from her ceiling; it shrinks as she
+# closes in on it.
+LIFT_PR_CHANCE = 0.3
+LIFT_MISS_CHANCE = 0.15
+LIFT_RECENT_WINDOW = timedelta(days=14)
+LIFT_EVENT_RETENTION = timedelta(days=30)
+# Finished sessions are remembered by id so a session is never trained twice. The
+# calendar keeps a week of past entries, so this only needs to outlast that.
+LIFT_PROCESSED_SESSION_LIMIT = 50
+# Channels she reads to know what the group has been up to before posting on her
+# own. Reading only: she still only ever posts unprompted in RANDOM_POST_CHANNEL_ID.
+SERVER_DIGEST_CHANNEL_IDS: list[int] = [799677088609075212, 1184946204333850694]
+SERVER_DIGEST_WINDOW = timedelta(hours=48)
+SERVER_DIGEST_LIMIT_PER_CHANNEL = 60
+# Long posts (the other bots' daily summaries) are cut so the digest stays a skim.
+SERVER_DIGEST_MAX_LINE_LENGTH = 300
+# Butting into conversations in the bot channel that weren't aimed at her.
+CHIME_IN_COOLDOWN = timedelta(minutes=45)
+CHIME_IN_HISTORY_LIMIT = 12
+# A reply split on blank lines goes out as at most this many Discord messages.
+MAX_MESSAGES_PER_REPLY = 3
+MESSAGE_GAP_SECONDS_MIN = 0.8
+MESSAGE_GAP_SECONDS_MAX = 2.0
+# Share of edgy replies handed to the bold model. The dice are rolled before the spice
+# classifier, so the other replies don't pay for classifying at all.
+BOLD_MODEL_CHANCE = 0.1

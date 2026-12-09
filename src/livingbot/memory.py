@@ -150,11 +150,11 @@ class MemoryStore:
             },
             # reasoning_effort is deliberately absent: mem0 only forwards it for
             # models its _is_reasoning_model() recognises, and that check
-            # excludes the gpt-5.x family, so setting it here does nothing.
+            # excludes the gpt-5.x and gpt-6.x families, so setting it here does nothing.
             "llm": {
                 "provider": "openai",
                 "config": {
-                    "model": "openai/gpt-5.6-luna",
+                    "model": "openai/gpt-6-luna",
                 },
             },
             "embedder": {

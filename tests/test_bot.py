@@ -18,16 +18,19 @@ from livingbot.bot import (
     format_message,
 )
 from livingbot.calendar import Calendar, PlanEntry
+from livingbot.chime_in import ChimeInDecision
 from livingbot.commitment_timing import CommitmentTimingDecision
 from livingbot.commitments import Commitment, Commitments
 from livingbot.directory import Directory
 from livingbot.hobbies import Hobbies, Hobby, HobbyLevel
 from livingbot.ignoring import IgnoreLog
+from livingbot.lifts import LiftLog
 from livingbot.mood import Mood
 from livingbot.photo import PhotoCooldown
 from livingbot.preferences import Preferences
 from livingbot.relations import Relation, RelationUpdate, apply_update
 from livingbot.scheduled_posts import ScheduledPost, ScheduledPosts
+from livingbot.spice import SpiceVerdict
 from livingbot.stories import Story
 
 # A fixed afternoon moment: outside the sleep window and with no elapsed time
@@ -45,6 +48,16 @@ def awake_clock():
     the whole module and are unaffected by this.
     """
     with patch.object(clock, "now", return_value=STABLE_NOW):
+        yield
+
+
+BOT_CHANNEL_ID = 777
+
+
+@pytest.fixture(autouse=True)
+def bot_channel():
+    """Make channel 777 the bot channel, the only place she speaks unprompted."""
+    with patch.object(config, "RANDOM_POST_CHANNEL_ID", BOT_CHANNEL_ID):
         yield
 
 
@@ -230,6 +243,9 @@ def make_bot(
     commitment_timing_judge: MagicMock | None = None,
     reply_shape_labeller: MagicMock | None = None,
     scheduled_post_store: MagicMock | None = None,
+    lift_store: MagicMock | None = None,
+    spice_classifier: MagicMock | None = None,
+    chime_in_judge: MagicMock | None = None,
 ) -> LivingBot:
     intents = discord.Intents.default()
     intents.message_content = True
@@ -255,6 +271,9 @@ def make_bot(
         or make_commitment_timing_judge(),
         reply_shape_labeller=reply_shape_labeller or make_reply_shape_labeller(),
         scheduled_post_store=scheduled_post_store,
+        lift_store=lift_store,
+        spice_classifier=spice_classifier,
+        chime_in_judge=chime_in_judge,
         intents=intents,
     )
 
@@ -640,6 +659,8 @@ async def test_attempt_response_sends_all_queued_channel_messages_to_llm(
         commitments=[],
         directory=ANY,
         can_ignore=False,
+        lifts=None,
+        bold=False,
     )
 
 
@@ -1770,10 +1791,11 @@ def make_commitment(
     nudged_at: datetime | None = None,
     check_after: datetime | None = None,
     made_at: datetime = datetime(2026, 6, 24, 12, 0),
+    channel_id: int = BOT_CHANNEL_ID,
 ) -> Commitment:
     return Commitment(
         user_id="42",
-        channel_id=777,
+        channel_id=channel_id,
         description="show a screenshot of my BG3 character",
         due_hint="next time I'm at my computer",
         made_at=made_at,
@@ -2396,10 +2418,11 @@ async def test_maybe_follow_up_preserves_fulfilled_status_set_during_the_run(
     commitment = make_commitment()
     store = make_commitment_store(Commitments(entries=[commitment]))
     llm_client = make_llm_client()
+    result = llm_client.complete.return_value
 
     async def fake_complete(*args, **kwargs):
         commitment.status = "fulfilled"
-        return llm_client.complete.return_value
+        return result
 
     llm_client.complete = AsyncMock(side_effect=fake_complete)
     bot = make_bot(
@@ -2777,3 +2800,245 @@ async def test_attempt_response_when_she_dislikes_everyone_talking_allows_ignori
     await bot._attempt_response()
 
     assert llm_client.complete.call_args.kwargs["can_ignore"] is True
+
+
+# ---------------------------------------------------------------------------
+# Splitting a reply into separate messages
+# ---------------------------------------------------------------------------
+
+
+@patch("livingbot.bot.asyncio.sleep", new_callable=AsyncMock)
+async def test_send_chunked_blank_line_sends_two_separate_messages(
+    mock_sleep: AsyncMock,
+) -> None:
+    channel = make_channel()
+
+    await _send_chunked(channel, "to masa\n\nnie znasz się", Directory({}))
+
+    assert [c.args[0] for c in channel.send.call_args_list] == [
+        "to masa",
+        "nie znasz się",
+    ]
+
+
+async def test_send_chunked_replaces_an_em_dash_before_sending() -> None:
+    channel = make_channel()
+
+    await _send_chunked(channel, "no trochę — serio", Directory({}))
+
+    channel.send.assert_called_once_with("no trochę, serio")
+
+
+# ---------------------------------------------------------------------------
+# Handing edgy replies to the bold model
+# ---------------------------------------------------------------------------
+
+
+def make_spice_classifier(bold: bool) -> MagicMock:
+    classifier = MagicMock()
+    classifier.classify = AsyncMock(return_value=SpiceVerdict(bold=bold, reason="test"))
+    return classifier
+
+
+@patch("livingbot.bot.random.random", return_value=0.99)
+async def test_wants_bold_model_when_the_dice_miss_skips_the_classifier(
+    mock_random: MagicMock,
+) -> None:
+    classifier = make_spice_classifier(bold=True)
+    bot = make_bot(spice_classifier=classifier)
+
+    await bot._wants_bold_model([], ["podnieca cię siłownia?"])
+
+    classifier.classify.assert_not_called()
+
+
+@patch("livingbot.bot.random.random", return_value=0.0)
+async def test_wants_bold_model_when_the_dice_hit_and_it_is_edgy_is_true(
+    mock_random: MagicMock,
+) -> None:
+    bot = make_bot(spice_classifier=make_spice_classifier(bold=True))
+
+    result = await bot._wants_bold_model([], ["podnieca cię siłownia?"])
+
+    assert result is True
+
+
+@patch("livingbot.bot.random.random", return_value=0.0)
+async def test_wants_bold_model_when_the_dice_hit_but_it_is_tame_is_false(
+    mock_random: MagicMock,
+) -> None:
+    bot = make_bot(spice_classifier=make_spice_classifier(bold=False))
+
+    result = await bot._wants_bold_model([], ["masz kredyt?"])
+
+    assert result is False
+
+
+# ---------------------------------------------------------------------------
+# Butting into conversations in the bot channel
+# ---------------------------------------------------------------------------
+
+
+def make_chime_in_judge(chime_in: bool = True) -> MagicMock:
+    judge = MagicMock()
+    judge.decide = AsyncMock(
+        return_value=ChimeInDecision(chime_in=chime_in, reason="test")
+    )
+    return judge
+
+
+def make_undirected_message(channel_id: int = BOT_CHANNEL_ID) -> MagicMock:
+    channel = make_messageable_channel()
+    channel.id = channel_id
+
+    async def fake_history(limit: int, before: object):
+        return
+        yield
+
+    channel.history = MagicMock(side_effect=fake_history)
+    author = other_user()
+    author.bot = False
+    return make_message(author=author, channel=channel)
+
+
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_maybe_chime_in_outside_the_bot_channel_does_not_consult_the_judge(
+    mock_user: PropertyMock,
+) -> None:
+    mock_user.return_value = bot_user()
+    judge = make_chime_in_judge()
+    bot = make_bot(chime_in_judge=judge)
+
+    await bot._maybe_chime_in(make_undirected_message(channel_id=123))
+
+    judge.decide.assert_not_called()
+
+
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_maybe_chime_in_on_another_bots_message_does_not_consult_the_judge(
+    mock_user: PropertyMock,
+) -> None:
+    mock_user.return_value = bot_user()
+    judge = make_chime_in_judge()
+    bot = make_bot(chime_in_judge=judge)
+    message = make_undirected_message()
+    message.author.bot = True
+
+    await bot._maybe_chime_in(message)
+
+    judge.decide.assert_not_called()
+
+
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_maybe_chime_in_when_the_judge_agrees_sends_a_message(
+    mock_user: PropertyMock,
+) -> None:
+    mock_user.return_value = bot_user()
+    bot = make_bot(chime_in_judge=make_chime_in_judge(chime_in=True))
+    message = make_undirected_message()
+
+    await bot._maybe_chime_in(message)
+
+    message.channel.send.assert_called_once_with("llm response")
+
+
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_maybe_chime_in_when_the_judge_declines_sends_nothing(
+    mock_user: PropertyMock,
+) -> None:
+    mock_user.return_value = bot_user()
+    bot = make_bot(chime_in_judge=make_chime_in_judge(chime_in=False))
+    message = make_undirected_message()
+
+    await bot._maybe_chime_in(message)
+
+    message.channel.send.assert_not_called()
+
+
+@patch.object(LivingBot, "user", new_callable=PropertyMock)
+async def test_maybe_chime_in_within_the_cooldown_does_not_consult_the_judge_again(
+    mock_user: PropertyMock,
+) -> None:
+    mock_user.return_value = bot_user()
+    judge = make_chime_in_judge(chime_in=True)
+    bot = make_bot(chime_in_judge=judge)
+    await bot._maybe_chime_in(make_undirected_message())
+
+    await bot._maybe_chime_in(make_undirected_message())
+
+    judge.decide.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Speaking unprompted only in the bot channel
+# ---------------------------------------------------------------------------
+
+
+@patch.object(LivingBot, "get_channel")
+@patch("livingbot.bot.clock")
+async def test_maybe_follow_up_on_a_promise_from_another_channel_does_not_consult_the_judge(
+    mock_clock: MagicMock, mock_get_channel: MagicMock
+) -> None:
+    mock_clock.now.return_value = AWAKE_NOW
+    mock_get_channel.return_value = make_messageable_channel()
+    judge = make_commitment_timing_judge()
+    store = make_commitment_store(
+        Commitments(entries=[make_commitment(channel_id=BOT_CHANNEL_ID + 1)])
+    )
+    bot = make_bot(commitment_store=store, commitment_timing_judge=judge)
+
+    await bot._maybe_follow_up_on_commitments()
+
+    judge.decide.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Lifting progress from finished gym sessions
+# ---------------------------------------------------------------------------
+
+
+def finished_gym_calendar() -> Calendar:
+    return Calendar(
+        home_location="home",
+        entries=[
+            PlanEntry(
+                id="gym1",
+                activity="gym",
+                location="gym",
+                start=STABLE_NOW - timedelta(hours=3),
+                end=STABLE_NOW - timedelta(hours=2),
+                hobby="gym",
+            )
+        ],
+    )
+
+
+def make_lift_store(log: LiftLog | None = None) -> MagicMock:
+    store = MagicMock()
+    store.load = MagicMock(return_value=log if log is not None else LiftLog())
+    store.save = MagicMock()
+    return store
+
+
+async def test_progress_lifts_trains_a_finished_gym_session() -> None:
+    lift_store = make_lift_store()
+    bot = make_bot(
+        calendar_store=make_calendar_store(finished_gym_calendar()),
+        lift_store=lift_store,
+    )
+
+    await bot._progress_lifts()
+
+    assert lift_store.save.call_args.args[0].processed_session_ids == ["gym1"]
+
+
+async def test_progress_lifts_does_not_train_a_session_twice() -> None:
+    lift_store = make_lift_store(LiftLog(processed_session_ids=["gym1"]))
+    bot = make_bot(
+        calendar_store=make_calendar_store(finished_gym_calendar()),
+        lift_store=lift_store,
+    )
+
+    await bot._progress_lifts()
+
+    lift_store.save.assert_not_called()

@@ -28,6 +28,7 @@ from livingbot.llm import (
     _build_stories_block,
     own_messages,
 )
+from livingbot.lifts import LiftLog
 from livingbot.relations import _ATTITUDE_BEHAVIOURS, Relation, attitude_behaviour
 from livingbot.tools import MessageImage
 from livingbot.stories import Story
@@ -540,3 +541,38 @@ async def test_complete_when_posting_unprompted_does_not_let_her_react(
     await make_llm_client().complete(**kwargs, trigger="Post something.")
 
     assert mock_run.await_args.kwargs["deps"].can_react is False
+
+
+@patch.object(Agent, "run", new_callable=AsyncMock)
+async def test_complete_when_bold_runs_on_the_bold_model(mock_run: AsyncMock) -> None:
+    bold_model = MagicMock(spec=OpenAIChatModel)
+    client = LLMClient(
+        MagicMock(spec=OpenAIChatModel), "instructions", bold_model=bold_model
+    )
+
+    await client.complete(**make_complete_kwargs(), bold=True)
+
+    assert mock_run.await_args.kwargs["model"] is bold_model
+
+
+@patch.object(Agent, "run", new_callable=AsyncMock)
+async def test_complete_when_not_bold_keeps_the_default_model(
+    mock_run: AsyncMock,
+) -> None:
+    client = LLMClient(
+        MagicMock(spec=OpenAIChatModel),
+        "instructions",
+        bold_model=MagicMock(spec=OpenAIChatModel),
+    )
+
+    await client.complete(**make_complete_kwargs())
+
+    assert mock_run.await_args.kwargs["model"] is None
+
+
+@patch.object(Agent, "run", new_callable=AsyncMock)
+async def test_complete_with_lifts_shows_her_numbers(mock_run: AsyncMock) -> None:
+    await make_llm_client().complete(**make_complete_kwargs(), lifts=LiftLog())
+
+    prompt_text = mock_run.await_args.args[0][0]
+    assert "przysiad 100 kg" in prompt_text

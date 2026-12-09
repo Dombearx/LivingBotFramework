@@ -23,7 +23,7 @@ def configure_logfire(app: FastAPI, service_name: str = "imagegen") -> None:
     # Reads the traceparent header callers send, so a generation shows up as one
     # trace spanning the calling service and this one rather than two.
     logfire.instrument_fastapi(app)
-    # capture_headers stays off so the RunPod bearer token never reaches Logfire.
+    # capture_headers stays off so the OpenRouter bearer token never reaches Logfire.
     logfire.instrument_httpx(capture_headers=False)
     logging.basicConfig(level=logging.INFO, handlers=[logfire.LogfireLoggingHandler()])
     logging.getLogger("imagegen").setLevel(logging.DEBUG)

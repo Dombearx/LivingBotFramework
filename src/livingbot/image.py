@@ -20,9 +20,8 @@ from livingbot.prompts import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_IMAGE_SERVICE_URL = "http://localhost:8100"
-# The service's own worst case is ~353s: up to 100s submitting the RunPod job,
-# 180s polling it, then 60s downloading the result. Giving up before that
-# abandons a job RunPod bills for whether or not we are still waiting.
+# The service gives OpenRouter up to 300s per image. Giving up before that
+# abandons an image that is billed whether or not we are still waiting.
 _REQUEST_TIMEOUT_SECONDS = 360.0
 
 _MIME_TYPES = {".png": "image/png", ".jpeg": "image/jpeg", ".jpg": "image/jpeg"}
@@ -32,11 +31,16 @@ def _image_service_url() -> str:
     return os.environ.get("IMAGE_SERVICE_URL", DEFAULT_IMAGE_SERVICE_URL)
 
 
-def _build_enhancer_agent() -> Agent[None, str]:
-    return Agent(
-        llm_config.build_chat_model(
+def _build_enhancer_agent(bold: bool = False) -> Agent[None, str]:
+    model = (
+        llm_config.build_chat_model(llm_config.BOLD_CHAT_MODEL)
+        if bold
+        else llm_config.build_chat_model(
             llm_config.PROMPT_ENHANCER_MODEL, reasoning_effort="low"
-        ),
+        )
+    )
+    return Agent(
+        model,
         name="prompt_enhancer",
         instructions=IMAGE_ENHANCER_SYSTEM_PROMPT,
         model_settings=ModelSettings(max_tokens=3000),
@@ -48,6 +52,7 @@ async def _enhance_prompt(
     include_mugda: bool,
     outfit_description: str,
     skill_clause: str = "",
+    bold: bool = False,
 ) -> str:
     parts: list[str] = [description]
     if include_mugda:
@@ -58,8 +63,11 @@ async def _enhance_prompt(
     if skill_clause:
         parts.append(skill_clause)
     user_message = " ".join(parts)
-    agent = _build_enhancer_agent()
-    with logfire.span("enhance_image_prompt", model=llm_config.PROMPT_ENHANCER_MODEL):
+    agent = _build_enhancer_agent(bold)
+    model_name = (
+        llm_config.BOLD_CHAT_MODEL if bold else llm_config.PROMPT_ENHANCER_MODEL
+    )
+    with logfire.span("enhance_image_prompt", model=model_name):
         result = await agent.run(user_message)
     return result.output or description
 
@@ -90,6 +98,7 @@ async def generate_image(
     include_mugda: bool,
     outfit_description: str = "",
     hobby: Hobby | None = None,
+    bold: bool = False,
 ) -> bytes:
     with logfire.span(
         "generate_image",
@@ -103,7 +112,7 @@ async def generate_image(
         # quietly turn a beginner's daub into a masterpiece.
         skill_clause = build_hobby_image_clause(hobby) if hobby is not None else ""
         scene = await _enhance_prompt(
-            description, include_mugda, outfit_description, skill_clause
+            description, include_mugda, outfit_description, skill_clause, bold
         )
         span.set_attribute("scene", scene)
         logger.info("Enhanced scene: %s", scene)

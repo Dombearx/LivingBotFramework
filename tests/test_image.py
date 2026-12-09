@@ -1,6 +1,7 @@
 import base64
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from livingbot import llm_config
 from livingbot.image import (
     _enhance_prompt,
     _reference_images,
@@ -370,3 +371,17 @@ async def test_generate_image_prompt_differs_between_novice_and_expert(
     expert_prompt = client.post.call_args.kwargs["json"]["prompt"]
 
     assert novice_prompt != expert_prompt
+
+
+@patch("livingbot.image.llm_config.build_chat_model")
+async def test_enhance_prompt_when_bold_writes_the_scene_with_the_bold_model(
+    mock_build_model: MagicMock,
+) -> None:
+    with patch("livingbot.image.Agent") as mock_agent_cls:
+        mock_agent_cls.return_value = _make_enhancer_agent("a scene")
+
+        await _enhance_prompt(
+            "mirror selfie", include_mugda=True, outfit_description="", bold=True
+        )
+
+    mock_build_model.assert_called_once_with(llm_config.BOLD_CHAT_MODEL)

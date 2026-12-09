@@ -57,6 +57,9 @@ class BotDeps:
     can_react: bool = False
     ignored: bool = False
     reaction: str | None = None
+    # Set when this reply runs on the bold model. Her photo prompt is then written by
+    # that model too, so a cheeky photo she decided on isn't toned down on the way.
+    bold: bool = False
 
 
 # Marks her own lines in a formatted history. The prompt builder reads it back out to
@@ -670,6 +673,7 @@ async def take_photo(
             include_mugda=include_mugda,
             outfit_description=outfit_description,
             hobby=hobby_entry,
+            bold=ctx.deps.bold,
         )
     except Exception:
         logger.exception("Image generation failed")

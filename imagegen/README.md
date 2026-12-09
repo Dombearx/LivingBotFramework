@@ -1,15 +1,15 @@
 # imagegen
 
-An HTTP service that turns a prompt into an image by running a RunPod job and
-returning the result. It knows nothing about any particular persona or visual
+An HTTP service that turns a prompt into an image through OpenRouter's image API
+and returns the result. It knows nothing about any particular persona or visual
 style — callers send the finished prompt and get back an image.
 
 ## Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/generate` | Text-to-image (RunPod `qwen-image-t2i`, or `qwen-image-t2i-lora` when LoRAs are supplied). |
-| `POST` | `/generate-with-reference` | Image guided by reference images, which keeps a subject's identity consistent (RunPod `nano-banana-edit`). |
+| `POST` | `/generate` | Text-to-image (OpenRouter `qwen/qwen-image-2.1-turbo`). |
+| `POST` | `/generate-with-reference` | Image guided by reference images, which keeps a subject's identity consistent (same model). |
 | `GET` | `/health` | Reports that the service is reachable. |
 
 **[`API.md`](API.md) is the integration contract** — request and response
@@ -24,7 +24,7 @@ for a read-only reference.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `RUNPOD_API_KEY` | yes | API key for RunPod's public endpoints. |
+| `OPENROUTER_API_KEY` | yes | OpenRouter API key used for image generation. |
 | `IMAGE_SERVICE_PORT` | no | Port to listen on (default `8000`). |
 | `LOGFIRE_TOKEN` | no | Logfire write token for observability. |
 
