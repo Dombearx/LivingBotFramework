@@ -74,7 +74,11 @@ def train_session(log: LiftLog, session_id: str, at: datetime) -> LiftLog:
 
 def build_lifts_block(log: LiftLog, now: datetime) -> str:
     numbers = ", ".join(f"{lift.name} {lift.weight_kg:g} kg" for lift in log.lifts)
-    lines = [f"Your current lifting numbers (one-rep max): {numbers}."]
+    lines = [
+        f"Your current lifting numbers (one-rep max): {numbers}.",
+        "Those are the most you have ever lifted. Anything heavier you have not done "
+        "yet.",
+    ]
     recent = [
         event
         for event in log.events

@@ -21,7 +21,7 @@ from livingbot.hobbies import EXPERIENCE_PER_SESSION, HobbyStore, find_hobby
 from livingbot.ignoring import IgnoreStore, may_ignore, record_ignore
 from livingbot.inventory import InventoryStore
 from livingbot.lifts import LiftLog, LiftStore, train_session
-from livingbot.llm import LLMClient, LLMResult, own_messages
+from livingbot.llm import LLMClient, LLMResult, build_life_state, own_messages
 from livingbot.reply_shapes import ReplyShapeLabeller
 from livingbot.memory import MemoryStore
 from livingbot.mood import (
@@ -55,6 +55,7 @@ from livingbot.image import generate_image
 from livingbot.scheduled_posts import ScheduledPostStore
 from livingbot.spice import SpiceClassifier
 from livingbot.spontaneous import SpontaneousStore
+from livingbot.statements import Statement, StatementStore
 from livingbot.stories import Story, StoryGenerator, StoryStore
 from livingbot.style import split_into_messages, strip_long_dashes
 from livingbot.timeformat import humanize_ago
@@ -191,6 +192,7 @@ class LivingBot(discord.Client):
         chime_in_judge: ChimeInJudge | None = None,
         server_summary_store: ServerSummaryStore | None = None,
         server_summarizer: ServerSummarizer | None = None,
+        statement_store: StatementStore | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -228,6 +230,7 @@ class LivingBot(discord.Client):
         self._last_chime_in_at: datetime | None = None
         self._server_summary_store = server_summary_store
         self._server_summarizer = server_summarizer
+        self._statement_store = statement_store
         # Separate from _state_lock: writing the summary waits on the LLM, and nothing
         # else should stall behind that.
         self._server_summary_lock = asyncio.Lock()
@@ -372,10 +375,36 @@ class LivingBot(discord.Client):
         # take_photo or mark a story told as it tells one.
         directory = self._directory()
         server_digest = await self._server_digest(now)
-        result = await self._llm_client.complete(
+        result = await self._compose(
             [],
             channel,
             config.RANDOM_POST_CHANNEL_ID,
+            now,
+            relations=self._relation_store.all(),
+            mood=self._mood_store.load(),
+            trigger=prompts.build_spontaneous_trigger(server_digest),
+            directory=directory,
+        )
+        if not result.output:
+            return
+        await self._say(channel, config.RANDOM_POST_CHANNEL_ID, result, directory)
+        logger.info("Posted a spontaneous message to channel %s", channel.id)
+
+    async def _compose(
+        self,
+        user_messages: list[str],
+        channel: discord.abc.Messageable,
+        channel_id: int,
+        now: datetime,
+        *args: Any,
+        **situation: Any,
+    ) -> LLMResult:
+        """Have her write something. Every message goes through here, whatever set it
+        off, so no path can end up knowing less about her own life than the others."""
+        return await self._llm_client.complete(
+            user_messages,
+            channel,
+            channel_id,
             self._calendar_store,
             self._activity_notes_store,
             self._inventory_store,
@@ -385,18 +414,28 @@ class LivingBot(discord.Client):
             self._preference_store,
             self._commitment_store,
             now,
-            relations=self._relation_store.all(),
-            mood=self._mood_store.load(),
-            trigger=prompts.build_spontaneous_trigger(server_digest),
+            *args,
             server_emojis=self._server_emojis_for_message(channel),
-            directory=directory,
             lifts=self._lifts(),
             server_summary=await self._server_summary(now),
+            **situation,
         )
+
+    async def _say(
+        self,
+        channel: discord.abc.Messageable,
+        channel_id: int,
+        result: LLMResult,
+        directory: Directory,
+    ) -> None:
         if result.photo is not None:
             self._on_photo_taken()
         await _send_chunked(channel, result.output, directory, photo=result.photo)
-        logger.info("Posted a spontaneous message to channel %s", channel.id)
+        if self._statement_store is None:
+            return
+        log = self._statement_store.load()
+        log.add(Statement(at=clock.now(), channel_id=channel_id, text=result.output))
+        self._statement_store.save(log)
 
     def _lifts(self) -> LiftLog | None:
         if self._lift_store is None:
@@ -418,9 +457,16 @@ class LivingBot(discord.Client):
             fresh = [entry for entry in finished if entry.id not in processed]
             if not fresh:
                 return
+            session_ends = {entry.end for entry in fresh}
             for entry in sorted(fresh, key=lambda e: e.end):
                 log = train_session(log, entry.id, entry.end)
             self._lift_store.save(log)
+            if any(e.kind == "pr" and e.at in session_ends for e in log.events):
+                # A promise may hang on exactly this number, so she looks at them now
+                # instead of whenever their last estimated wait runs out.
+                commitments = self._commitment_store.load()
+                commitments.wake_open(now)
+                self._commitment_store.save(commitments)
         logger.info("Trained %d finished gym session(s)", len(fresh))
 
     async def _server_summary(self, now: datetime) -> str | None:
@@ -525,34 +571,21 @@ class LivingBot(discord.Client):
             bold = await self._wants_bold_model(history[:-1], history[-1:])
             span.set_attribute("bold", bold)
             directory = self._directory()
-            result = await self._llm_client.complete(
+            result = await self._compose(
                 [],
                 channel,
                 channel.id,
-                self._calendar_store,
-                self._activity_notes_store,
-                self._inventory_store,
-                self._spending_store,
-                self._hobby_store,
-                self._story_store,
-                self._preference_store,
-                self._commitment_store,
                 now,
                 relations=[self._relation_store.load(str(message.author.id))],
                 mood=self._mood_store.load(),
                 history=history,
                 trigger=prompts.CHIME_IN_TRIGGER_MESSAGE,
-                server_emojis=self._server_emojis_for_message(channel),
                 directory=directory,
-                lifts=self._lifts(),
-                server_summary=await self._server_summary(now),
                 bold=bold,
             )
             if not result.output:
                 return
-            if result.photo is not None:
-                self._on_photo_taken()
-            await _send_chunked(channel, result.output, directory, photo=result.photo)
+            await self._say(channel, channel.id, result, directory)
         logger.info("Chimed in on channel %s: %s", channel.id, decision.reason)
 
     async def _maybe_post_scheduled(self) -> None:
@@ -580,18 +613,10 @@ class LivingBot(discord.Client):
         # Same reasoning as the spontaneous post above: the main chat agent writes
         # it, since it's the same person talking to the same people.
         directory = self._directory()
-        result = await self._llm_client.complete(
+        result = await self._compose(
             [],
             channel,
             config.RANDOM_POST_CHANNEL_ID,
-            self._calendar_store,
-            self._activity_notes_store,
-            self._inventory_store,
-            self._spending_store,
-            self._hobby_store,
-            self._story_store,
-            self._preference_store,
-            self._commitment_store,
             now,
             relations=self._relation_store.all(),
             mood=self._mood_store.load(),
@@ -601,17 +626,26 @@ class LivingBot(discord.Client):
                 if post.mention_user_id is not None
                 else None,
             ),
-            server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
-            lifts=self._lifts(),
-            server_summary=await self._server_summary(now),
         )
-        if result.photo is not None:
-            self._on_photo_taken()
-        await _send_chunked(channel, result.output, directory, photo=result.photo)
+        if not result.output:
+            await self._cancel_scheduled_post(post.id)
+            return
+        await self._say(channel, config.RANDOM_POST_CHANNEL_ID, result, directory)
         logger.info(
             "Posted scheduled message about '%s' to channel %s", post.topic, channel.id
         )
+
+    async def _cancel_scheduled_post(self, post_id: str) -> None:
+        assert self._scheduled_post_store is not None
+        async with self._state_lock:
+            posts = self._scheduled_post_store.load()
+            for post in posts.entries:
+                if post.id == post_id:
+                    post.status = "cancelled"
+                    post.posted_at = None
+            self._scheduled_post_store.save(posts)
+        logger.warning("Cancelled scheduled post %s: nothing fit to send", post_id)
 
     async def _maybe_follow_up_on_commitments(self) -> None:
         now = clock.now()
@@ -633,14 +667,9 @@ class LivingBot(discord.Client):
                 return
 
     async def _retire_stale_commitments(self, now: datetime) -> None:
-        cutoff = now - config.COMMITMENT_RETIREMENT_PERIOD
         async with self._state_lock:
             commitments = self._commitment_store.load()
-            stale = [
-                c
-                for c in commitments.entries
-                if c.status == "open" and c.made_at < cutoff
-            ]
+            stale = [c for c in commitments.open_entries() if c.is_stale(now)]
             if not stale:
                 return
             for commitment in stale:
@@ -671,8 +700,21 @@ class LivingBot(discord.Client):
             format_message(message, own=message.author == self.user)
             for message in reversed(history_messages)
         ]
+        life_state = await build_life_state(
+            self._calendar_store,
+            self._activity_notes_store,
+            self._inventory_store,
+            self._spending_store,
+            self._hobby_store,
+            self._preference_store,
+            self._commitment_store,
+            self._lifts(),
+            self._directory(),
+            now,
+        )
+        situation = self._build_commitment_timing_context(commitment, now, history)
         decision = await self._commitment_timing_judge.decide(
-            self._build_commitment_timing_context(commitment, now, history)
+            f"The facts of her life:\n{life_state}{situation}"
         )
         if decision is None:
             await self._defer_commitment(
@@ -680,6 +722,7 @@ class LivingBot(discord.Client):
             )
             return False
 
+        commitment.awaits_event = decision.awaits_event
         if not decision.should_follow_up:
             retry_hours = (
                 decision.retry_in_hours
@@ -709,18 +752,10 @@ class LivingBot(discord.Client):
             history_messages, config.HISTORY_IMAGE_LIMIT
         )
         directory = self._directory()
-        result = await self._llm_client.complete(
+        result = await self._compose(
             [],
             channel,
             commitment.channel_id,
-            self._calendar_store,
-            self._activity_notes_store,
-            self._inventory_store,
-            self._spending_store,
-            self._hobby_store,
-            self._story_store,
-            self._preference_store,
-            self._commitment_store,
             now,
             memories,
             [relation],
@@ -729,14 +764,15 @@ class LivingBot(discord.Client):
             history=history,
             commitments=[commitment],
             trigger=prompts.COMMITMENT_TRIGGER_MESSAGE,
-            server_emojis=self._server_emojis_for_message(channel),
             directory=directory,
-            lifts=self._lifts(),
-            server_summary=await self._server_summary(now),
         )
-        if result.photo is not None:
-            self._on_photo_taken()
-        await _send_chunked(channel, result.output, directory, photo=result.photo)
+        if not result.output:
+            # Nothing reached them, so even a promise she just marked as kept stays open.
+            await self._defer_commitment(
+                commitment, now, config.COMMITMENT_WITHHELD_RETRY_HOURS
+            )
+            return False
+        await self._say(channel, commitment.channel_id, result, directory)
         # The agent may have already called resolve_commitment itself while handling
         # this; only stamp nudged_at, don't clobber a status it just set to fulfilled.
         current = next(
@@ -757,7 +793,7 @@ class LivingBot(discord.Client):
         await self._save_commitment_outcome(
             commitment,
             status="open",
-            nudged_at=None,
+            nudged_at=commitment.nudged_at,
             check_after=now + timedelta(hours=retry_hours),
         )
 
@@ -775,14 +811,15 @@ class LivingBot(discord.Client):
                     entry.status = status
                     entry.nudged_at = nudged_at
                     entry.check_after = check_after
+                    entry.awaits_event = commitment.awaits_event
             self._commitment_store.save(commitments)
 
     def _build_commitment_timing_context(
         self, commitment: Commitment, now: datetime, history: list[str]
     ) -> str:
         directory = self._directory()
-        calendar = self._calendar_store.load()
         mood = self._mood_store.load()
+        calendar = self._calendar_store.load()
         lines = [f"Right now it is {now:%A, %Y-%m-%d %H:%M}."]
         current = calendar.current_entry(now)
         if current is not None:
@@ -1111,24 +1148,15 @@ class LivingBot(discord.Client):
                     bold = await self._wants_bold_model(history, formatted)
                     span.set_attribute("bold", bold)
                     directory = self._directory()
-                    result = await self._llm_client.complete(
+                    result = await self._compose(
                         formatted,
                         channel,
                         channel.id,
-                        self._calendar_store,
-                        self._activity_notes_store,
-                        self._inventory_store,
-                        self._spending_store,
-                        self._hobby_store,
-                        self._story_store,
-                        self._preference_store,
-                        self._commitment_store,
                         now,
                         memories,
                         relations,
                         mood,
                         photo_hint=self._photo_hint_for_message(),
-                        server_emojis=self._server_emojis_for_message(channel),
                         images=images,
                         waiting_since=min(
                             clock.to_local(m.created_at) for m in messages
@@ -1138,8 +1166,6 @@ class LivingBot(discord.Client):
                         commitments=commitments,
                         directory=directory,
                         can_ignore=can_ignore,
-                        lifts=self._lifts(),
-                        server_summary=await self._server_summary(now),
                         bold=bold,
                     )
                     span.set_attribute("photo", result.photo is not None)
@@ -1186,9 +1212,7 @@ class LivingBot(discord.Client):
             return (
                 f"(you didn't write anything — you just reacted with {result.reaction})"
             )
-        if result.photo is not None:
-            self._on_photo_taken()
-        await _send_chunked(channel, result.output, directory, photo=result.photo)
+        await self._say(channel, channel.id, result, directory)
         asyncio.create_task(self._store_memories(messages, result.output, author_ids))
         return result.output
 
@@ -1334,7 +1358,8 @@ def build() -> LivingBot:
     # dropdown); must also be enabled as a privileged intent in the Discord
     # Developer Portal or the gateway will reject the connection.
     intents.members = True
-    llm_client = LLMClient.create()
+    statement_store = StatementStore(config.STATEMENT_DATA_PATH)
+    llm_client = LLMClient.create(statement_store)
     memory_store = MemoryStore.create(config.MEMORY_DATA_PATH)
     relation_store = RelationStore(config.RELATION_DATA_PATH)
     relation_updater = RelationUpdater.create()
@@ -1387,6 +1412,7 @@ def build() -> LivingBot:
         chime_in_judge=chime_in_judge,
         server_summary_store=server_summary_store,
         server_summarizer=server_summarizer,
+        statement_store=statement_store,
         intents=intents,
     )
 

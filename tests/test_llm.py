@@ -3,6 +3,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic_ai import Agent, BinaryContent, UnexpectedModelBehavior
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.openai import OpenAIChatModel
 
 from livingbot import config
@@ -576,3 +578,60 @@ async def test_complete_with_lifts_shows_her_numbers(mock_run: AsyncMock) -> Non
 
     prompt_text = mock_run.await_args.args[0][0]
     assert "przysiad 100 kg" in prompt_text
+
+
+def make_checked_client(drafts: list[str], findings: list[str | None]) -> LLMClient:
+    remaining = iter(drafts)
+
+    def write(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(next(remaining))])
+
+    checker = MagicMock()
+    checker.find_contradiction = AsyncMock(side_effect=findings)
+    return LLMClient(FunctionModel(write), "instructions", consistency_checker=checker)
+
+
+async def test_complete_when_draft_contradicts_her_life_sends_the_rewrite() -> None:
+    client = make_checked_client(["mam 70", "mam 67,5"], ["her best is 67.5", None])
+
+    result = await client.complete(**make_complete_kwargs())
+
+    assert result.output == "mam 67,5"
+
+
+async def test_complete_when_rewrite_still_contradicts_withholds_her_own_post() -> None:
+    client = make_checked_client(["mam 70", "mam 70"], ["wrong", "still wrong"])
+
+    result = await client.complete(**make_complete_kwargs(), trigger="Post something.")
+
+    assert result.output == ""
+
+
+async def test_complete_when_rewrite_still_contradicts_answers_a_waiting_person() -> (
+    None
+):
+    client = make_checked_client(["mam 70", "no 70"], ["wrong", "still wrong"])
+
+    result = await client.complete(**make_complete_kwargs())
+
+    assert result.output == "no 70"
+
+
+@patch.object(Agent, "run", new_callable=AsyncMock)
+async def test_complete_shows_open_promises_even_when_nobody_asked(
+    mock_run: AsyncMock,
+) -> None:
+    kwargs = make_complete_kwargs()
+    kwargs["commitment_store"].load.return_value.open_entries.return_value = [
+        Commitment(
+            user_id="42",
+            channel_id=1,
+            description="wrzucić fotę",
+            due_hint="po 70",
+            made_at=NOW,
+        )
+    ]
+
+    await make_llm_client().complete(**kwargs, trigger="Post something.")
+
+    assert "wrzucić fotę (po 70)" in mock_run.await_args.args[0][0]

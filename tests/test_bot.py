@@ -32,6 +32,7 @@ from livingbot.preferences import Preferences
 from livingbot.relations import Relation, RelationUpdate, apply_update
 from livingbot.scheduled_posts import ScheduledPost, ScheduledPosts
 from livingbot.spice import SpiceVerdict
+from livingbot.statements import StatementStore
 from livingbot.stories import Story
 
 # A fixed afternoon moment: outside the sleep window and with no elapsed time
@@ -127,6 +128,8 @@ def make_week_planner(entries: list[PlanEntry] | None = None) -> MagicMock:
 def make_inventory_store() -> MagicMock:
     store = MagicMock()
     store.all = AsyncMock(return_value=[])
+    store.recent = AsyncMock(return_value=[])
+    store.recently_acquired = AsyncMock(return_value=[])
     return store
 
 
@@ -249,6 +252,7 @@ def make_bot(
     chime_in_judge: MagicMock | None = None,
     server_summary_store: MagicMock | None = None,
     server_summarizer: MagicMock | None = None,
+    statement_store: StatementStore | None = None,
 ) -> LivingBot:
     intents = discord.Intents.default()
     intents.message_content = True
@@ -279,6 +283,7 @@ def make_bot(
         chime_in_judge=chime_in_judge,
         server_summary_store=server_summary_store,
         server_summarizer=server_summarizer,
+        statement_store=statement_store,
         intents=intents,
     )
 
@@ -3139,3 +3144,102 @@ async def test_server_summary_when_summarizer_fails_saves_nothing(
     await bot._server_summary(STABLE_NOW)
 
     store.save.assert_not_called()
+
+
+@patch.object(LivingBot, "get_channel")
+@patch("livingbot.bot.clock")
+async def test_maybe_follow_up_shows_the_timing_judge_her_lifting_numbers(
+    mock_clock: MagicMock, mock_get_channel: MagicMock
+) -> None:
+    mock_clock.now.return_value = AWAKE_NOW
+    mock_get_channel.return_value = make_messageable_channel()
+    judge = make_commitment_timing_judge()
+    judge.decide = AsyncMock(return_value=make_timing_decision(should_follow_up=False))
+    lift_store = MagicMock()
+    lift_store.load.return_value = LiftLog()
+    bot = make_bot(
+        commitment_store=make_commitment_store(
+            Commitments(entries=[make_commitment()])
+        ),
+        commitment_timing_judge=judge,
+        lift_store=lift_store,
+    )
+
+    await bot._maybe_follow_up_on_commitments()
+
+    assert "wyciskanie leżąc 65 kg" in judge.decide.call_args.args[0]
+
+
+@patch.object(LivingBot, "get_channel")
+@patch("livingbot.bot.clock")
+async def test_maybe_follow_up_when_message_withheld_reopens_the_promise(
+    mock_clock: MagicMock, mock_get_channel: MagicMock
+) -> None:
+    mock_clock.now.return_value = AWAKE_NOW
+    mock_get_channel.return_value = make_messageable_channel()
+    judge = make_commitment_timing_judge()
+    judge.decide = AsyncMock(return_value=make_timing_decision())
+    commitment = make_commitment()
+    store = make_commitment_store(Commitments(entries=[commitment]))
+    llm_client = make_llm_client("")
+    withheld = llm_client.complete.return_value
+
+    async def resolve_then_withhold(*args, **kwargs):
+        commitment.status = "fulfilled"
+        return withheld
+
+    llm_client.complete = AsyncMock(side_effect=resolve_then_withhold)
+    bot = make_bot(
+        commitment_store=store, commitment_timing_judge=judge, llm_client=llm_client
+    )
+
+    await bot._maybe_follow_up_on_commitments()
+
+    assert store.save.call_args.args[0].entries[0].status == "open"
+
+
+@patch("livingbot.lifts.random.random", return_value=0.0)
+@patch("livingbot.bot.clock")
+async def test_progress_lifts_when_she_sets_a_pr_wakes_open_promises(
+    mock_clock: MagicMock, mock_random: MagicMock
+) -> None:
+    mock_clock.now.return_value = AWAKE_NOW
+    session = PlanEntry(
+        activity="gym session",
+        location="gym",
+        start=AWAKE_NOW - timedelta(hours=3),
+        end=AWAKE_NOW - timedelta(hours=1),
+        hobby=config.LIFT_HOBBY,
+    )
+    lift_store = MagicMock()
+    lift_store.load.return_value = LiftLog()
+    store = make_commitment_store(
+        Commitments(
+            entries=[make_commitment(check_after=AWAKE_NOW + timedelta(days=5))]
+        )
+    )
+    bot = make_bot(
+        calendar_store=make_calendar_store(
+            Calendar(home_location="home", entries=[session])
+        ),
+        commitment_store=store,
+        lift_store=lift_store,
+    )
+
+    await bot._progress_lifts()
+
+    assert store.save.call_args.args[0].entries[0].check_after == AWAKE_NOW
+
+
+@patch("livingbot.bot.clock")
+async def test_say_records_what_she_wrote_in_that_channel(
+    mock_clock: MagicMock, tmp_path: Path
+) -> None:
+    mock_clock.now.return_value = AWAKE_NOW
+    statement_store = StatementStore(tmp_path)
+    bot = make_bot(statement_store=statement_store)
+    result = MagicMock(output="dalej remis", photo=None)
+
+    await bot._say(make_messageable_channel(), 7, result, Directory({}))
+
+    assert [s.text for s in statement_store.load().recent_in(7)] == ["dalej remis"]

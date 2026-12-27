@@ -1,15 +1,17 @@
+import logging
 from datetime import datetime, timedelta
 from typing import Self
 
 import discord
 from pydantic_ai import Agent, AgentRunResult, UnexpectedModelBehavior
-from pydantic_ai.messages import ModelMessage, UserContent
+from pydantic_ai.messages import ModelMessage, ToolReturnPart, UserContent
 from pydantic_ai.models.openai import OpenAIChatModel
 
 from livingbot import config, llm_config, prompts
 from livingbot.activity_notes import ActivityNotes, ActivityNotesStore
 from livingbot.calendar import Calendar, CalendarStore, PlanEntry
 from livingbot.commitments import Commitment, CommitmentStore
+from livingbot.consistency import ConsistencyChecker
 from livingbot.hobbies import Hobbies, HobbyStore, recent_hobbies
 from livingbot.inventory import InventoryItem, InventoryStore
 from livingbot.lifts import LiftLog, build_lifts_block
@@ -18,6 +20,7 @@ from livingbot.preferences import Preferences, PreferenceStore
 from livingbot.directory import Directory
 from livingbot.relations import Relation, attitude_behaviour
 from livingbot.spending import SpendingStore
+from livingbot.statements import Statement, StatementStore, statement_lines
 from livingbot.stories import Story, StoryStore
 from livingbot.timeformat import humanize_ago
 from livingbot.tools import (
@@ -48,11 +51,20 @@ from livingbot.tools import (
     take_photo,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class LLMResult:
-    def __init__(self, run_result: AgentRunResult[str] | None, deps: BotDeps) -> None:
+    def __init__(
+        self,
+        run_result: AgentRunResult[str] | None,
+        deps: BotDeps,
+        withheld: bool = False,
+    ) -> None:
         self._run_result = run_result
-        self.output: str = run_result.output if run_result is not None else ""
+        self.output: str = (
+            run_result.output if run_result is not None and not withheld else ""
+        )
         self.photo: bytes | None = deps.photo_result
         self.ignored: bool = deps.ignored
         self.reaction: str | None = deps.reaction
@@ -63,11 +75,13 @@ class LLMResult:
 
 class LLMClient:
     @classmethod
-    def create(cls) -> Self:
+    def create(cls, statement_store: StatementStore | None = None) -> Self:
         return cls(
             llm_config.build_chat_model(llm_config.CHAT_MODEL, reasoning_effort="low"),
             prompts.SYSTEM_PROMPT,
             bold_model=llm_config.build_chat_model(llm_config.BOLD_CHAT_MODEL),
+            statement_store=statement_store,
+            consistency_checker=ConsistencyChecker.create(),
         )
 
     def __init__(
@@ -75,8 +89,12 @@ class LLMClient:
         model: OpenAIChatModel,
         instructions: str,
         bold_model: OpenAIChatModel | None = None,
+        statement_store: StatementStore | None = None,
+        consistency_checker: ConsistencyChecker | None = None,
     ) -> None:
         self._bold_model = bold_model
+        self._statement_store = statement_store
+        self._consistency_checker = consistency_checker
         self._agent: Agent[BotDeps, str] = Agent(
             model,
             name="chat",
@@ -158,26 +176,26 @@ class LLMClient:
         parts: list[str] = []
         if photo_hint:
             parts.append(f"{photo_hint}\n\n")
-        calendar = calendar_store.load()
-        parts.append(_build_calendar_block(calendar, now))
+
+        async def life_state() -> str:
+            return await build_life_state(
+                calendar_store,
+                activity_notes_store,
+                inventory_store,
+                spending_store,
+                hobby_store,
+                preference_store,
+                commitment_store,
+                lifts,
+                directory,
+                now,
+            )
+
+        parts.append(await life_state())
         if waiting_since is not None:
-            parts.append(_build_delay_block(calendar, waiting_since, now))
-        parts.append(_build_activity_notes_block(activity_notes_store.load()))
-        hobbies = hobby_store.load()
-        parts.append(_build_hobbies_block(hobbies))
-        recent_items = await inventory_store.recently_acquired(
-            now - config.RECENT_PURCHASE_WINDOW
-        )
-        recent_block = _build_recent_block(hobbies, recent_items, now)
-        if recent_block:
-            parts.append(recent_block)
-        if lifts is not None:
-            parts.append(build_lifts_block(lifts, now))
+            parts.append(_build_delay_block(calendar_store.load(), waiting_since, now))
         if mood is not None:
             parts.append(build_mood_block(mood, now))
-        parts.append(spending_store.summary() + "\n\n")
-        parts.append(_build_inventory_block(await inventory_store.recent()))
-        parts.append(_build_preferences_block(preference_store.load()))
         if relations:
             parts.append(_build_relations_block(relations, directory))
         if commitments:
@@ -190,6 +208,13 @@ class LLMClient:
             parts.append(_build_server_summary_block(server_summary))
         if server_emojis:
             parts.append(_build_server_emojis_block(server_emojis))
+        statements = (
+            self._statement_store.load().recent_in(channel_id)
+            if self._statement_store is not None
+            else []
+        )
+        if statements:
+            parts.append(_build_statements_block(statements, now))
         if history:
             parts.append(_build_history_block(history))
         if shared_ending:
@@ -206,12 +231,42 @@ class LLMClient:
             "".join(parts),
             *(image.content for image in images),
         ]
+        model = self._bold_model if bold else None
         try:
-            run_result = await self._agent.run(
-                prompt,
-                deps=deps,
-                model=self._bold_model if bold else None,
+            run_result = await self._agent.run(prompt, deps=deps, model=model)
+            if self._consistency_checker is None:
+                return LLMResult(run_result, deps)
+
+            async def find_contradiction() -> str | None:
+                if deps.ignored or deps.reaction is not None:
+                    return None
+                # The state is rebuilt because she may have changed it while writing:
+                # bought the thing, kept the promise, settled on a new opinion.
+                return await self._consistency_checker.find_contradiction(
+                    run_result.output,
+                    _build_consistency_context(
+                        await life_state(),
+                        run_result.all_messages(),
+                        statements,
+                        (history or []) + user_messages,
+                        has_photo=deps.photo_result is not None,
+                        now=now,
+                    ),
+                )
+
+            contradiction = await find_contradiction()
+            if contradiction is None:
+                return LLMResult(run_result, deps)
+            logger.info(
+                "Rewriting a message that contradicts her life: %s", contradiction
             )
+            run_result = await self._agent.run(
+                prompts.build_rewrite_request(contradiction),
+                deps=deps,
+                model=model,
+                message_history=run_result.all_messages(),
+            )
+            contradiction = await find_contradiction()
         except UnexpectedModelBehavior:
             # Answering with silence or a bare reaction means ending the turn with no
             # text at all, which the agent's str output rejects and retries into this
@@ -220,7 +275,117 @@ class LLMClient:
             if not deps.ignored and deps.reaction is None:
                 raise
             return LLMResult(None, deps)
-        return LLMResult(run_result, deps)
+        if contradiction is None:
+            return LLMResult(run_result, deps)
+        # Someone waiting for an answer still gets one. Nobody is waiting for a message
+        # she starts herself, so that one is better left unsent.
+        withheld = trigger is not None
+        logger.warning(
+            "%s a message that still contradicts her life: %s",
+            "Withheld" if withheld else "Sending",
+            contradiction,
+        )
+        return LLMResult(run_result, deps, withheld=withheld)
+
+
+async def build_life_state(
+    calendar_store: CalendarStore,
+    activity_notes_store: ActivityNotesStore,
+    inventory_store: InventoryStore,
+    spending_store: SpendingStore,
+    hobby_store: HobbyStore,
+    preference_store: PreferenceStore,
+    commitment_store: CommitmentStore,
+    lifts: LiftLog | None,
+    directory: Directory,
+    now: datetime,
+) -> str:
+    """The facts of her life right now.
+
+    Everything that writes or judges her messages reads this same text, so none of
+    them can disagree about what has actually happened.
+    """
+    hobbies = hobby_store.load()
+    recent_items = await inventory_store.recently_acquired(
+        now - config.RECENT_PURCHASE_WINDOW
+    )
+    parts = [
+        _build_calendar_block(calendar_store.load(), now),
+        _build_activity_notes_block(activity_notes_store.load()),
+        _build_hobbies_block(hobbies),
+        _build_recent_block(hobbies, recent_items, now),
+    ]
+    if lifts is not None:
+        parts.append(build_lifts_block(lifts, now))
+    parts.append(spending_store.summary() + "\n\n")
+    parts.append(_build_inventory_block(await inventory_store.recent()))
+    parts.append(_build_preferences_block(preference_store.load()))
+    parts.append(
+        _build_open_promises_block(
+            list(commitment_store.load().open_entries()), directory
+        )
+    )
+    return "".join(parts)
+
+
+def _build_open_promises_block(
+    commitments: list[Commitment], directory: Directory
+) -> str:
+    if not commitments:
+        return ""
+    lines = ["Promises you have made and not kept yet:"]
+    lines.extend(
+        f"  to {directory.name_for(c.user_id)}: {c.description} ({c.due_hint})"
+        for c in commitments
+    )
+    return "\n".join(lines) + "\n\n"
+
+
+def _build_statements_block(statements: list[Statement], now: datetime) -> str:
+    return (
+        "What you have written in this channel lately, oldest first:\n"
+        + "\n".join(statement_lines(statements, now))
+        + "\nThis is here so you don't contradict or repeat yourself, not as a style to "
+        "copy.\n\n"
+    )
+
+
+def _tool_findings(messages: list[ModelMessage]) -> list[str]:
+    return [
+        f"  {part.tool_name}: {part.model_response_str()}"
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart)
+    ]
+
+
+def _build_consistency_context(
+    life_state: str,
+    messages: list[ModelMessage],
+    statements: list[Statement],
+    conversation: list[str],
+    has_photo: bool,
+    now: datetime,
+) -> str:
+    sections = [f"FACTS OF HER LIFE:\n{life_state.rstrip()}"]
+    findings = _tool_findings(messages)
+    if findings:
+        sections.append(
+            "WHAT SHE LOOKED UP OR DID WHILE WRITING:\n" + "\n".join(findings)
+        )
+    if statements:
+        sections.append(
+            "HER OWN EARLIER MESSAGES HERE:\n"
+            + "\n".join(statement_lines(statements, now))
+        )
+    if conversation:
+        sections.append(
+            "THE CONVERSATION:\n"
+            + "\n".join(conversation[-config.CONSISTENCY_HISTORY_LIMIT :])
+        )
+    if has_photo:
+        sections.append("A photo she just took is attached to this message.")
+    return "\n\n".join(sections)
 
 
 def _build_calendar_block(calendar: Calendar, now: datetime) -> str:
@@ -452,7 +617,7 @@ def _build_commitments_block(
         lines.append(line + ")")
     lines.append(
         "If it's genuinely time and it fits the conversation, follow through now. Once "
-        "you do, call resolve_commitment so you don't bring it up again. One you have "
+        "you really have, call resolve_commitment; talking about it is not keeping it. One you have "
         "already brought up doesn't need raising a second time — leave it be unless "
         "they come back to it."
     )
