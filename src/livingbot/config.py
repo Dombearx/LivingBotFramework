@@ -28,6 +28,13 @@ COMMITMENT_DATA_PATH = Path("data/commitments")
 # How long an unkept promise stays worth chasing. Past this she quietly lets it
 # go, the way people do, instead of carrying it around forever.
 COMMITMENT_RETIREMENT_PERIOD = timedelta(days=14)
+# A promise tied to something happening first ("once I hit 70") has no date to run
+# past, so it gets far longer before she lets it go.
+COMMITMENT_AWAITING_EVENT_RETIREMENT_PERIOD = timedelta(days=90)
+# How long she leaves a promise alone after bringing it up without keeping it.
+COMMITMENT_FOLLOWUP_COOLDOWN = timedelta(days=4)
+# How long before retrying a follow-up whose message wasn't fit to send.
+COMMITMENT_WITHHELD_RETRY_HOURS = 24.0
 # Fallback wait when the follow-up judge doesn't estimate one itself.
 COMMITMENT_DEFAULT_RETRY_HOURS = 3.0
 # How much of the channel the follow-up judge sees, so it can tell whether she
@@ -96,6 +103,12 @@ DELAY_EXPLANATION_THRESHOLD = timedelta(minutes=20)
 ONBOARDING_PERIOD = timedelta(days=3)
 ONBOARDING_RESPONSE_BOOST = 2.0
 ONBOARDING_REST_DELAY_DIVISOR = 4.0
+STATEMENT_DATA_PATH = Path("data/statements")
+STATEMENT_RETENTION = timedelta(days=14)
+# How many of her own past messages in a channel she is reminded of.
+STATEMENT_PROMPT_LIMIT = 15
+# How much of the conversation the consistency checker reads around her draft.
+CONSISTENCY_HISTORY_LIMIT = 15
 LIFT_DATA_PATH = Path("data/lifts")
 # The hobby whose finished calendar sessions move her lifting numbers.
 LIFT_HOBBY = "gym"

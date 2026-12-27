@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from livingbot import config
 from livingbot.commitments import Commitment, Commitments, CommitmentStore
 
 
@@ -113,3 +114,21 @@ def test_awaiting_followup_excludes_a_dropped_commitment() -> None:
     result = commitments.awaiting_followup(NOW)
 
     assert result == []
+
+
+def test_awaiting_followup_includes_an_unkept_promise_after_the_cooldown() -> None:
+    commitment = _commitment()
+    commitment.nudged_at = NOW - config.COMMITMENT_FOLLOWUP_COOLDOWN
+    commitments = Commitments(entries=[commitment])
+
+    result = commitments.awaiting_followup(NOW)
+
+    assert result == [commitment]
+
+
+def test_is_stale_keeps_a_promise_awaiting_an_event_past_the_usual_period() -> None:
+    commitment = _commitment()
+    commitment.awaits_event = True
+    now = commitment.made_at + config.COMMITMENT_RETIREMENT_PERIOD + timedelta(days=1)
+
+    assert commitment.is_stale(now) is False

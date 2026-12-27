@@ -28,6 +28,8 @@ RELATION_UPDATER_MODEL = "openai/gpt-6-luna"
 # much time has actually passed) and whether interjecting now would read as natural.
 # The check_after mechanism keeps it to a handful of calls per promise.
 COMMITMENT_TIMING_MODEL = "openai/gpt-6-luna"
+# Reads every message she is about to send against the facts of her life, so cheap.
+CONSISTENCY_MODEL = "openai/gpt-6-luna"
 PROMPT_ENHANCER_MODEL = "openai/gpt-5-nano"
 # Names what her last few messages share at the end, once per reply. It reads four
 # short messages and answers with a phrase, so a cheap model covers it.
